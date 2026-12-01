@@ -1,0 +1,19 @@
+{
+  "base_archive": "apex-engine-main(20261130-110813).zip",
+  "release": "SESSION_AUTHORITY_HARDENING_COMPLETION_CANDIDATE",
+  "release_version_manifest_changed": false,
+  "files": {
+    "engine/execution/traderspost_paper.py": {
+      "sha256": "f0d8ec3762602fac6aa32a1dd5fca615759464f1cfd2c7a808ba85ba20f453b9",
+      "bytes": 17436
+    },
+    "engine/execution/paper_order_preflight.py": {
+      "sha256": "043d94d8068a8194e7181ecb28bbbc32f67bdf631af15893f4b7f54ce48fc7a5",
+      "bytes": 5179
+    },
+    "tests/test_apex_session_authority_paper_closure.py": {
+      "sha256": "032204dfa31b163d70975b6aed0346b76ad3cbf637a46da745d379a54c1b4364",
+      "bytes": 5099
+    }
+  }
+}

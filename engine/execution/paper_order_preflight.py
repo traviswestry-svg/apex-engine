@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from engine.options.spxo_contract_lifecycle import classify_contract, execution_blockers
+from engine.canonical_market_calendar import rth_open
 import os
 
 ET = ZoneInfo('America/New_York')
@@ -28,14 +29,17 @@ def inspect(candidate=None, *, clock=None, decision_reader=None):
     execution must never consume this diagnostic as a dispatch permission.
     """
     data = candidate if isinstance(candidate, dict) else {}
-    local = (clock or datetime.now(timezone.utc)).astimezone(ET)
+    moment = clock or datetime.now(timezone.utc)
+    # Diagnostic is never an order permit. Reject ambiguous injected clock values.
+    calendar_authorized = isinstance(moment, datetime) and moment.tzinfo is not None and moment.utcoffset() is not None and rth_open(moment)
+    local = moment.astimezone(ET) if isinstance(moment, datetime) and moment.tzinfo is not None and moment.utcoffset() is not None else datetime.now(ET)
     minute = local.hour * 60 + local.minute
     blockers = []
     flags = {
         'paper_mode': os.getenv('APEX_TRADERSPOST_MODE') == 'paper',
         'paper_account_attested': os.getenv('APEX_TRADERSPOST_PAPER_CONFIRMED', '').lower() == 'true',
         'live_routing_disabled': os.getenv('APEX_LIVE_ORDER_ROUTING_ENABLED', 'false').lower() != 'true',
-        'within_entry_window': local.weekday() < 5 and 575 <= minute <= 690,
+        'within_entry_window': bool(calendar_authorized and 575 <= minute < 690),
         'broker_reconciliation_operational': False,
         'verified_daily_loss_enforcement': False,
         'verified_position_exit': False,

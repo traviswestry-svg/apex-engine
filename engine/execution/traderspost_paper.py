@@ -17,6 +17,7 @@ import urllib.request
 import urllib.error
 from zoneinfo import ZoneInfo
 from engine.options.spxo_contract_lifecycle import execution_blockers
+from engine.canonical_market_calendar import rth_open
 
 VERSION = '69.10.39'
 ET = ZoneInfo('America/New_York')
@@ -68,6 +69,12 @@ def make_signal(request_data, clock=None):
     if blockers:
         raise ValueError("CONTRACT_LIFECYCLE_BLOCKED:" + ",".join(blockers))
     when = clock or now_utc()
+    if not isinstance(when, datetime) or when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError("timezone-aware signal timestamp required")
+    # Treat cash-session authorization as server-only; the request cannot override it.
+    # The current strategy has stricter 09:35-11:30/11:55 windows.
+    if not rth_open(when):
+        raise ValueError("SPX_EXCHANGE_SESSION_CLOSED")
     local = when.astimezone(ET)
     # Exit instructions remain available until 11:55 ET for protective flattening.
     minutes = local.hour * 60 + local.minute
