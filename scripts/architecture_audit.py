@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_ROOT_PYTHON = {
     "apex_engines.py",      # compatibility facade
     "app.py",               # legacy-compatible web module
+    "apply_web_request_memory_v1.py",  # reviewed overlay installer
     "collect_observation.py",  # operator CLI
     "flatfiles_ingest.py",  # operator CLI
     "flatfiles_probe.py",   # operator CLI

@@ -1,14 +1,12 @@
 """Standard-library-only tests for observational attribution."""
-import importlib.util
 from pathlib import Path
 import threading
 import unittest
 from unittest.mock import patch
 
+from engine import web_request_memory_attribution as a
+
 MODULE = Path(__file__).resolve().parents[1] / 'engine' / 'web_request_memory_attribution.py'
-spec = importlib.util.spec_from_file_location('attribution_under_test', MODULE)
-a = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(a)
 
 
 class AttributionTests(unittest.TestCase):
