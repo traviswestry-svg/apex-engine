@@ -18,6 +18,13 @@ def test_registry_contains_audited_missing_variables():
     assert required <= set(REGISTRY)
 
 
+def test_web_request_memory_registry_defaults():
+    enabled = REGISTRY['APEX_WEB_REQUEST_MEMORY_ENABLED']
+    sample_every = REGISTRY['APEX_WEB_REQUEST_MEMORY_SAMPLE_EVERY']
+    assert (enabled.default, enabled.expected_type) == ('false', 'boolean')
+    assert (sample_every.default, sample_every.expected_type) == ('8', 'integer')
+
+
 def test_snapshot_is_deep_copied_and_content_addressed():
     source = {'decision': {'bias': 'BULLISH'}, 'rows': [1, 2]}
     snap = immutable_snapshot(source)

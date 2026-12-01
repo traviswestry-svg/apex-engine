@@ -58,6 +58,7 @@ TEST_ONLY_ALLOWLIST = {
     "engine.morning_forecast_shadow_calibration",
     "engine.scanner_freshness_deadline",
     "engine.trigger_observatory_historical_query_audit",
+    "engine.web_request_memory_attribution",
 }
 
 _VERSION_SUFFIX = re.compile(r"_v\d")

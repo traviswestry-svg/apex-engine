@@ -207,3 +207,8 @@ Full suite 1,518 passed / 0 failed.
 - `engine.forward_provenance_phase4e` supports a read-only research review of
   external infrastructure evidence; it has no application or scanner runtime
   integration and cannot authorize production activation.
+
+## Web request memory test-only allowance (2026-12-01)
+- `engine.web_request_memory_attribution` is an opt-in observational overlay;
+  its installer requires review against the target checkout before runtime
+  integration, and its tests exercise it in the meantime.
