@@ -1,6 +1,18 @@
 {
+<<<<<<< Updated upstream
   "engine/web_request_memory_attribution.py": "1b0b11d27e2af9a41f5b34a941f8cca546053edb6a32af1f4fbf69d28110a6be",
   "tests/test_web_request_memory_attribution.py": "82395e8c688b1e37b0c18d99a9b403d3374b4cf9f3b370180e9c18ff04741b52",
   "apply_web_request_memory_v1.py": "25a01036bb3dd9d6e15d795d3be4ac77297d89da01618f9b27d5ac42d6c5ea4e",
   "README_WEB_REQUEST_MEMORY_ATTRIBUTION_v1.md": "fcd885a1bbcb7a94aee05f88fb5b86dc5fcbd6f230ee35cc3b83998be5e8a648"
+=======
+  "release": "APEX Extended Market Session Compatibility v1",
+  "baseline": "apex-engine-main(20261207-101449).zip",
+  "files": {
+    "CHANGED_FILES.md": "dc4855263b6e810930be18ed44470f1db49a3eca9cd7efc1d468945764692915",
+    "README_DEPLOY.md": "d437c51247c1d5ab284795af146e820037eec10e47174ebdd18db9045436c06b",
+    "app.py.patch": "7ad713aeab78e17015cc941f9ad94e68ea0f2349ece5978a3ef1994998a7cbbe",
+    "engine/extended_market_session_compatibility.py": "15bc3412f7ebb15b20af1e12bd3f7a1bddf66a62c98259fa780bf66a1b376235",
+    "tests/test_extended_market_session_compatibility.py": "be0f509d091097cc49a04e3dcb75c28d4a344fdbea96c7ec0290719c8f94886c"
+  }
+>>>>>>> Stashed changes
 }
