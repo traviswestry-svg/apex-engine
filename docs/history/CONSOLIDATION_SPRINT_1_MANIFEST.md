@@ -218,9 +218,3 @@ Full suite 1,518 passed / 0 failed.
 - `engine.web_request_memory_attribution` is an opt-in observational overlay;
   its installer requires review against the target checkout before runtime
   integration, and its tests exercise it in the meantime.
-
-## Extended market session test-only allowance (2026-12-07)
-- `engine.extended_market_session_compatibility` is a standalone,
-  observation-only classifier and opt-in bar partitioner. Its intended health
-  integration is not present in this checkout; tests exercise it pending
-  reviewed runtime integration, without granting trading authority.
