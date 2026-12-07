@@ -7,11 +7,11 @@ import tempfile
 import unittest
 from unittest.mock import patch as mock_patch
 
-ROOT = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('closure', ROOT / 'apply_apex_observability_closure.py')
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('closure', ROOT / 'scripts' / 'apply_apex_observability_closure.py')
 closure = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(closure)
-SOURCE = ROOT / 'source' / 'app.py'
+SOURCE = ROOT / 'tests' / 'fixtures' / 'observability_closure' / 'app.py'
 
 
 class ClosureTests(unittest.TestCase):

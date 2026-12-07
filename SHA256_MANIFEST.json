@@ -6,10 +6,9 @@
     "engine/extended_market_session_compatibility.py"
   ],
   "files": {
-    "apply_apex_observability_closure.py": "fddbe3fe6451fee3b1482df6aa01db0b8bd3467a1d192caba0a7aad171f7a521",
-    "app.py.patch": "86fbb3bae4d74aa7ed259c8aee0206081a77500cc5a68585878c5a98d76f1c7e",
-    "test_observability_closure_integration.py": "1c6866b3160be0ac7ec6a37366555076d5e551b0460ecf7f9201f5c807a99fdd",
-    "source/app.py": "adffa91033611e99885c8159502f3119862cfa266c33a0bc85f77313c1439156",
-    "README_APEX_OBSERVABILITY_INTEGRATION_CLOSURE.md": "3aa99ed1b3e84a90f6fea961479ec028a3927836b6056571b3fc251800fde4fd"
+    "scripts/apply_apex_observability_closure.py": "fddbe3fe6451fee3b1482df6aa01db0b8bd3467a1d192caba0a7aad171f7a521",
+    "tests/test_observability_closure_integration.py": "ff6ab411905f78a7f9f85e923c7b49fc07955a5920165a3917d044e24a3795b0",
+    "tests/fixtures/observability_closure/app.py": "adffa91033611e99885c8159502f3119862cfa266c33a0bc85f77313c1439156",
+    "README_APEX_OBSERVABILITY_INTEGRATION_CLOSURE.md": "f0a56c94ad638c4a82724e122d0509263e7cb77cb4f397d12d7b0d84c79f2196"
   }
 }
