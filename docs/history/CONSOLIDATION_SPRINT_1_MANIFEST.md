@@ -181,6 +181,12 @@ Full suite 1,518 passed / 0 failed.
   research readiness assessment; it does not participate in application or
   scanner runtime execution or authorize production activation.
 
+## Extended market session test-only allowance
+- `engine.extended_market_session_compatibility` provides standalone,
+  observation-only session classification and opt-in bar partitioning; it is
+  not integrated into application or scanner runtime and grants no execution
+  or decision authority.
+
 ## Phase 4A test-only allowance (2026-11-23)
 - `engine.forward_provenance_render_observer` supports a read-only Render
   deployment observation; it does not participate in application or scanner
