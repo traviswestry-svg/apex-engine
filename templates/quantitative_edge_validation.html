@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>APEX Quantitative Edge Validation</title><style>
+:root{color-scheme:dark}body{margin:0;padding:24px;background:#07111f;color:#e7edf7;font:15px Arial,sans-serif}main{max-width:1320px;margin:auto}h1{font-size:27px;margin:8px 0}h2{font-size:19px;margin:0 0 12px}h3{font-size:15px;margin:15px 0 8px}p{line-height:1.5}a{color:#8fc0ff}.muted{color:#a6b7cb}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{background:#0e1c2e;border:1px solid #263b55;border-radius:12px;padding:16px;margin:12px 0}.metric{font-size:25px;margin:6px 0;font-variant-numeric:tabular-nums}.pill{display:inline-block;border:1px solid #52697c;border-radius:6px;padding:6px 9px;font-size:12px;color:#ffd166}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:9px;text-align:left;border-bottom:1px solid #263b55;white-space:nowrap}th{color:#a6b7cb}ul{padding-left:22px}li{margin:6px 0}.note{font-size:13px;color:#a6b7cb}.warn{color:#ffd166}details{margin:12px 0}summary{cursor:pointer;font-weight:bold}nav{font-size:13px;margin-bottom:12px}footer{font-size:12px;color:#a6b7cb}@media(max-width:600px){body{padding:12px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:12px}.metric{font-size:21px}}
+</style></head><body><main>
+<nav><a href="/apex_os">APEX OS</a> · <a href="/apex_os/effectiveness">Historical Effectiveness</a> · <a href="/api/research/quantitative-edge-validation">JSON report</a></nav>
+<h1>SPX Quantitative Edge Validation</h1>
+<p class="muted">Observational research · 09:35–11:30 ET · governed five-minute SPX outcome window</p>
+<span class="pill">{{ report.status | replace('_', ' ') }}</span>
+<p class="note">No trade generation, automatic calibration, or order authority. All outcome statistics below refer to SPX index points, not option profits.</p>
+{% macro number(value, suffix='') -%}{{ '—' if value is none else value|string + suffix }}{%- endmacro %}
+<div class="grid">
+  <div class="card"><small>Ledger rows examined</small><div class="metric">{{ report.rows_examined }}</div></div>
+  <div class="card"><small>Qualified observations</small><div class="metric">{{ report.unique_qualified_decisions_before_thinning }}</div></div>
+  <div class="card"><small>Non-overlapping</small><div class="metric">{{ report.nonoverlapping_observations }}</div></div>
+  <div class="card"><small>Distinct sessions</small><div class="metric">{{ report.distinct_sessions }}</div></div>
+</div>
+{% if report.truncated %}<p class="warn">The bounded ledger query was truncated. This report covers only the requested recent rows, not the entire historical record.</p>{% endif %}
+{% if not report.ok %}<p class="warn">Evidence read unavailable: {{ report.error }}. No partial data was treated as a result.</p>{% endif %}
+<div class="card"><h2>Chronological comparison</h2><p class="note">Earlier sessions: {{ report.chronological_partition.earlier_session_count }} · Recent sessions: {{ report.chronological_partition.recent_session_count }} · Recent start: {{ report.chronological_partition.recent_start_date or '—' }}. Minimum per qualified sample: {{ report.min_sample }} observations and {{ report.min_distinct_sessions }} distinct sessions. This is a descriptive partition, not a prospective holdout.</p>
+<div class="scroll"><table><thead><tr><th>Decision cohort</th><th>Period</th><th>N</th><th>Sessions</th><th>Terminal + rate</th><th>Mean move (pts)</th><th>Mean MFE</th><th>Mean MAE</th><th>Session mean CI</th><th>Sample status</th></tr></thead><tbody>
+{% for name, cohort in report.cohorts.items() %}{% for period in ['all','earlier_sessions','recent_sessions'] %}{% set m=cohort[period] %}
+<tr><td>{{ name|replace('_',' ') }}</td><td>{{ period|replace('_',' ') }}</td><td>{{ m.sample_size }}</td><td>{{ m.distinct_sessions }}</td><td>{{ number(m.positive_terminal_rate_pct,'%') }}</td><td>{{ number(m.mean_terminal_move_points) }}</td><td>{{ number(m.mean_mfe_points) }}</td><td>{{ number(m.mean_mae_abs_points) }}</td><td>{{ m.session_bootstrap_mean_move_ci95_points|join(' to ') if m.session_bootstrap_mean_move_ci95_points else '—' }}</td><td>{{ m.research_status|replace('_',' ') }}</td></tr>
+{% endfor %}{% endfor %}</tbody></table></div></div>
+{% for name, cohort in report.cohorts.items() %}
+<div class="card"><h2>{{ name|replace('_',' ') }} — recent breakdowns</h2>
+{% for dimension, values in cohort.recent_breakdowns.items() %}<details{% if dimension=='setup' %} open{% endif %}><summary>{{ dimension|replace('_',' ')|title }}</summary>
+<div class="scroll"><table><thead><tr><th>Group</th><th>Observations</th><th>Sessions</th><th>Terminal + rate</th><th>Mean move (pts)</th><th>Mean MFE</th><th>Mean MAE</th><th>Sample status</th></tr></thead><tbody>
+{% for m in values %}<tr><td>{{ m.value }}</td><td>{{ m.sample_size }}</td><td>{{ m.distinct_sessions }}</td><td>{{ number(m.positive_terminal_rate_pct,'%') }}</td><td>{{ number(m.mean_terminal_move_points) }}</td><td>{{ number(m.mean_mfe_points) }}</td><td>{{ number(m.mean_mae_abs_points) }}</td><td>{{ m.research_status|replace('_',' ') }}</td></tr>{% else %}<tr><td colspan="8">No qualified observations in this period.</td></tr>{% endfor %}</tbody></table></div></details>{% endfor %}
+<h3>Conditional flow-independence comparison</h3><p class="note">{{ cohort.recent_flow_comparison.status|replace('_',' ') }} · {{ cohort.recent_flow_comparison.qualifying_strata }} qualifying strata. Not a measurement of directional order-flow confirmation or causal predictive value. See the JSON report for stratum details.</p>
+<details><summary>Unknown decision-time context</summary><ul>{% for key, count in cohort.unknown_context_counts.items() %}<li>{{ key|replace('_',' ') }}: {{ count }}</li>{% endfor %}</ul></details></div>
+{% endfor %}
+<div class="card"><h2>Option economics</h2><p class="warn">{{ report.option_economics.status|replace('_',' ') }}</p><p>{{ report.option_economics.reason }}</p></div>
+<div class="card"><h2>Evidence integrity</h2><p>Overlapping windows removed: {{ report.overlapping_windows_excluded }}</p><ul>{% for reason,count in report.exclusions.items() %}<li>{{ reason|replace('_',' ') }}: {{ count }}</li>{% else %}<li>No exclusions recorded.</li>{% endfor %}</ul></div>
+<div class="card"><h2>Interpretation</h2><ul>{% for note in report.interpretation %}<li>{{ note }}</li>{% endfor %}</ul></div>
+<footer>Quantitative Edge Validation {{ report.version }} · {{ report.mode }} · Execution authority: none</footer>
+</main></body></html>

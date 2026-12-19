@@ -477,6 +477,16 @@ capabilities:
     decision_authority: none
     guardrails: [read_only, advisory_reference_probability_only, no_automatic_recalibration]
 
+  quantitative_edge_validation:
+    canonical_module: engine.quantitative_edge_validation
+    status: active
+    version: "1.0.0"
+    inputs: [canonical_decision_snapshots, governed_300_second_spx_outcomes, frozen_decision_time_context]
+    outputs: [research_cohorts, chronological_partition, nonoverlapping_window_metrics, context_coverage, session_uncertainty, evidence_exclusions]
+    api_routes: [/api/research/quantitative-edge-validation, /api/research/quantitative-edge-validation/capability, /apex_os/quantitative-edge-validation]
+    decision_authority: none
+    guardrails: [read_only, no_new_signals, no_regrading, no_option_pnl_proxy, no_automatic_calibration, separate_abstentions, no_execution_authority]
+
   canonical_persistence:
     canonical_module: engine.canonical_persistence
     status: active
