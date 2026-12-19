@@ -1431,6 +1431,15 @@ except Exception as _cca_err:
     CONFIDENCE_CALIBRATION_AUDIT_AVAILABLE = False
     print(f"APEX 66.8.0 Confidence Calibration Audit unavailable (non-fatal): {_cca_err}", flush=True)
 
+# Quantitative edge validation — request-time research only, no scanner/decision hook.
+try:
+    from engine.quantitative_edge_validation_routes import register_quantitative_edge_validation_routes
+    QUANTITATIVE_EDGE_VALIDATION_AVAILABLE = True
+except Exception as _qev_err:
+    register_quantitative_edge_validation_routes = None
+    QUANTITATIVE_EDGE_VALIDATION_AVAILABLE = False
+    print(f"APEX Quantitative Edge Validation unavailable (non-fatal): {type(_qev_err).__name__}", flush=True)
+
 # APEX 67.1.0 — Silent-Degradation Observability (read-only diagnostics).
 try:
     from engine.silent_degradation_observability import record_degradation
@@ -14724,6 +14733,10 @@ try:
     if CONFIDENCE_CALIBRATION_AUDIT_AVAILABLE and register_confidence_calibration_audit_routes is not None:
         register_confidence_calibration_audit_routes(app)
         print("APEX 66.8.0 Confidence Calibration Audit routes registered.", flush=True)
+
+    if QUANTITATIVE_EDGE_VALIDATION_AVAILABLE and register_quantitative_edge_validation_routes is not None:
+        register_quantitative_edge_validation_routes(app)
+        print("APEX Quantitative Edge Validation research routes registered.", flush=True)
 
     if SILENT_DEGRADATION_OBSERVABILITY_AVAILABLE and register_silent_degradation_observability_routes is not None:
         register_silent_degradation_observability_routes(app)
