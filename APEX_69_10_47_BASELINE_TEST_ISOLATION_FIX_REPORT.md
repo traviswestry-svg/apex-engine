@@ -9,7 +9,7 @@ one empty-environment configuration bug.
 - 1 test skipped because its prior audit dependency was unavailable
 - 30 subtests passed
 - 0 failures
-- Full-suite runtime: 99.91 seconds
+- Updated full-suite runtime: 126.21 seconds
 
 ## Changes
 
@@ -36,6 +36,8 @@ one empty-environment configuration bug.
 5. Operational-health test
    - Both process-local scanner dictionaries, scanner runtime, and persisted
      coverage readers are isolated for the timestamp-fallback scenario.
+   - The scan-age/heartbeat separation scenario now uses the same isolation,
+     preventing a live Render scanner from racing the fixture timestamp.
 
 ## Safety and scope
 
@@ -64,3 +66,6 @@ python -m pytest -q
 Targeted result: `51 passed, 15 subtests passed`.
 
 Full result: `3370 passed, 1 skipped, 30 subtests passed`.
+
+The operational-health module was also run five consecutive times after the
+Render scanner-race isolation update: all five runs passed (`8 passed` each).
