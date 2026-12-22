@@ -6,6 +6,7 @@ import json
 import hashlib
 import unittest
 import subprocess
+import os
 
 SCRIPT=pathlib.Path(__file__).resolve().parents[1]/'scripts'/'apex_stage3b311_semantic_replay.py'
 spec=importlib.util.spec_from_file_location('stage311',SCRIPT)
@@ -48,6 +49,10 @@ class SemanticReplayTest(unittest.TestCase):
     z.writestr('manifest.json',json.dumps(man))
     for p in man['files']:z.writestr(p,b'bad')
    with self.assertRaises(ValueError):m.bundle_load(fn)
+ @unittest.skipIf(
+  bool(os.getenv('RENDER_SERVICE_ID') or os.getenv('RENDER') or pathlib.Path('/opt/render/project').exists()),
+  'offline historical replay is intentionally blocked on Render',
+ )
  def test_complete_offline_run(self):
   with tempfile.TemporaryDirectory() as t:
    fn=pathlib.Path(t)/'b.zip';out=pathlib.Path(t)/'out.json'

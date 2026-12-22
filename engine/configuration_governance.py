@@ -401,7 +401,10 @@ def _issue(level:str, code:str, message:str, variable:Optional[str]=None)->Dict[
     return {"level":level,"code":code,"variable":variable,"message":message}
 
 def execution_safety(env: Optional[Mapping[str,str]]=None) -> Dict[str,Any]:
-    env=env or os.environ
+    # An explicitly supplied empty mapping is a valid isolated environment.
+    # Using ``env or os.environ`` leaked the host/Render environment into tests
+    # and into callers that intentionally requested an empty configuration.
+    env=os.environ if env is None else env
     broker_env=(_raw(env,"ETRADE_ENV") or "sandbox").lower()
     global_enabled, global_err=_bool(env,"ETRADE_ENABLE_TRADING",False)
     confirmation_gate, conf_err=_bool(env,"APEX_CONFIRMATION_GATED_EXECUTION_ENABLED",False)
@@ -442,7 +445,9 @@ def _validate_value(defn:VariableDefinition, value:str)->Optional[str]:
     return None
 
 def diagnostics(env: Optional[Mapping[str,str]]=None) -> Dict[str,Any]:
-    env=env or os.environ; issues=[]; variables=[]
+    # Preserve an explicitly supplied empty mapping.  Only ``None`` means
+    # "inspect the process environment".
+    env=os.environ if env is None else env; issues=[]; variables=[]
     for name,defn in REGISTRY.items():
         raw=_raw(env,name); configured=bool(raw)
         if configured:
