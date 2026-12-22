@@ -123,7 +123,9 @@ def test_run_main_without_deployment_evidence(tmp_path):
     root=fixture(tmp_path/'data')
     out=tmp_path/'report.json'
     a=subprocess.run([sys.executable,str(SCRIPTS/'apex_stage3b310_origin_population_audit.py'), '--root',str(root),
-        '--max-rows','8','--output',str(out)],text=True,capture_output=True)
+        '--max-rows','8','--output',str(out),
+        '--deployment-history',str(tmp_path/'missing-deployment-history.json'),
+        '--native-evidence',str(tmp_path/'missing-native-evidence.json')],text=True,capture_output=True)
     assert a.returncode==0,a.stderr
     r=json.loads(out.read_text())
     assert r['deployment_provenance']['deployment_completion_correlated'] is False

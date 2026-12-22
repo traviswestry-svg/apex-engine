@@ -5,11 +5,18 @@ import app as apex_app
 
 def test_health_timestamp_is_never_null(monkeypatch):
     monkeypatch.setattr(apex_app, "SCANNER_STARTED", True)
+    monkeypatch.setattr(apex_app, "_read_scanner_coverage_status", lambda: {"available": False})
+    monkeypatch.setattr(apex_app, "_effective_scanner_runtime", lambda generated_dt=None: {
+        "authority": "LOCAL_PROCESS", "heartbeat_fresh": False,
+        "effective_started": True, "effective_thread_alive": False,
+        "process_scan_completion": {}, "source": "TEST_ISOLATED",
+    })
     with apex_app.STATE_LOCK:
-        apex_app.STATE["updated_at"] = None
-        apex_app.STATE["last_scan_duration_seconds"] = None
-        apex_app.STATE["scanner_heartbeat_at"] = None
-        apex_app.STATE["data_sources"] = {"polygon": True, "quantdata": False}
+        for state in (apex_app.STATE, apex_app.SCANNER_STATE):
+            monkeypatch.setitem(state, "updated_at", None)
+            monkeypatch.setitem(state, "last_scan_duration_seconds", None)
+            monkeypatch.setitem(state, "scanner_heartbeat_at", None)
+            monkeypatch.setitem(state, "data_sources", {"polygon": True, "quantdata": False})
     body = apex_app.app.test_client().get("/health").get_json()
     assert body["updated_at"]
     assert body["updated_at_basis"] == "status_generated_at"

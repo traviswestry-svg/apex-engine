@@ -1,8 +1,17 @@
 """APEX 50.6.1 — LTPE spot context and next-session path tests."""
 import tempfile
 
+import pytest
+
 from engine import historical_level_calibration as hlce
 from engine import level_transition_probability as ltpe
+
+
+@pytest.fixture(autouse=True)
+def _isolated_read_model(monkeypatch):
+    """Do not let Render's durable SPX context override fixture values."""
+    monkeypatch.setattr(ltpe, "_load_latest_morning_brief", lambda symbol="SPX": None)
+    monkeypatch.setattr(ltpe, "_load_durable_canonical_context", lambda symbol="SPX": None)
 
 
 def _db():

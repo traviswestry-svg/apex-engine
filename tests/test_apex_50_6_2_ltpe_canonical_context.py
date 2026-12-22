@@ -1,7 +1,15 @@
 import sqlite3
 
+import pytest
+
 from engine import level_transition_probability as ltpe
 from engine import historical_level_calibration as hlce
+
+
+@pytest.fixture(autouse=True)
+def _isolated_durable_context(monkeypatch):
+    """This module tests inline/persisted HLCE precedence, not global state."""
+    monkeypatch.setattr(ltpe, "_load_durable_canonical_context", lambda symbol="SPX": None)
 
 
 def _brief():
