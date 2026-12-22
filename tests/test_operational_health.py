@@ -120,11 +120,21 @@ def test_last_scan_age_and_heartbeat_are_separate(monkeypatch):
     scan_at = (now - dt.timedelta(seconds=45)).isoformat()
     heartbeat_at = (now - dt.timedelta(seconds=5)).isoformat()
     monkeypatch.setattr(apex_app, "SCANNER_STARTED", True)
+    # A Render web instance may have a live scanner worker and a persisted
+    # completion journal.  This unit test validates timestamp semantics using
+    # its own fixtures, so isolate those external authorities from the request.
+    monkeypatch.setattr(apex_app, "_read_scanner_coverage_status", lambda: {"available": False})
+    monkeypatch.setattr(apex_app, "_effective_scanner_runtime", lambda generated_dt=None: {
+        "authority": "LOCAL_PROCESS", "heartbeat_fresh": False,
+        "effective_started": True, "effective_thread_alive": True,
+        "process_scan_completion": {}, "source": "TEST_ISOLATED",
+    })
     with apex_app.STATE_LOCK:
-        apex_app.STATE["updated_at"] = scan_at
-        apex_app.STATE["last_scan_duration_seconds"] = 2.5
-        apex_app.STATE["scanner_heartbeat_at"] = heartbeat_at
-        apex_app.STATE["scanner_thread_alive"] = True
+        for state in (apex_app.STATE, apex_app.SCANNER_STATE):
+            monkeypatch.setitem(state, "updated_at", scan_at)
+            monkeypatch.setitem(state, "last_scan_duration_seconds", 2.5)
+            monkeypatch.setitem(state, "scanner_heartbeat_at", heartbeat_at)
+            monkeypatch.setitem(state, "scanner_thread_alive", True)
     body = apex_app.app.test_client().get("/health").get_json()
     assert body["updated_at_basis"] == "last_completed_scan"
     assert body["last_scan_at"] == scan_at
