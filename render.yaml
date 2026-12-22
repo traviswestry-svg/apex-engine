@@ -31,7 +31,21 @@ services:
       - key: ACCOUNT_SIZE
         value: "60000"
       - key: MAX_RISK_PER_TRADE
-        value: "750"
+        value: "2000"
+      - key: TRADE_MAX_RISK_PER_TRADE
+        value: "2000"
+      - key: TRADE_MAX_DAILY_LOSS
+        value: "1000"
+      - key: TRADE_MAX_TRADES_PER_DAY
+        value: "3"
+      - key: TRADE_ENTRY_START_ET
+        value: "09:35"
+      - key: TRADE_NO_NEW_AFTER_ET
+        value: "11:30"
+      - key: TRADE_COOLDOWN_SEC
+        value: "900"
+      - key: TRADE_MAX_HOLD_SEC
+        value: "300"
       - key: MIN_FINAL_SCORE
         value: "78"
       - key: MIN_ALERT_SCORE
@@ -39,7 +53,7 @@ services:
       - key: PREBREAKOUT_DISTANCE_PCT
         value: "2.0"
       - key: SCAN_INTERVAL_SECONDS
-        value: "300"
+        value: "30"
       - key: RUN_SCANNER_ON_IMPORT
         value: "false"
       - key: APEX_PERSISTENT_DISK_PATH

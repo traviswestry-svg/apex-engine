@@ -42,14 +42,14 @@ class RiskLimits:
     sandbox_only: bool = True                     # ETRADE_ENABLE_TRADING flips this
     require_confirmation: bool = True
     max_contracts: int = 10
-    max_risk_per_trade: float = 1000.0            # dollars
-    max_daily_loss: float = 2500.0                # dollars
+    max_risk_per_trade: float = 2000.0            # dollars
+    max_daily_loss: float = 1000.0                # dollars
     no_new_trades_after_et: str = "11:30"         # HH:MM ET
-    session_open_et: str = "09:30"
+    session_open_et: str = "09:35"
     session_close_et: str = "16:00"
     max_spread_pct: float = 12.0                  # reject wider than this
     max_quote_age_seconds: float = 20.0
-    cooldown_seconds: int = 30
+    cooldown_seconds: int = 900
 
     @classmethod
     def from_env(cls) -> "RiskLimits":
@@ -57,12 +57,13 @@ class RiskLimits:
             sandbox_only=not _envb("ETRADE_ENABLE_TRADING", False),
             require_confirmation=_envb("ETRADE_REQUIRE_CONFIRMATION", True),
             max_contracts=_envi("TRADE_MAX_CONTRACTS", 10),
-            max_risk_per_trade=_envf("TRADE_MAX_RISK_PER_TRADE", 1000.0),
-            max_daily_loss=_envf("TRADE_MAX_DAILY_LOSS", 2500.0),
+            max_risk_per_trade=_envf("TRADE_MAX_RISK_PER_TRADE", 2000.0),
+            max_daily_loss=_envf("TRADE_MAX_DAILY_LOSS", 1000.0),
             no_new_trades_after_et=os.getenv("TRADE_NO_NEW_AFTER_ET", "11:30"),
+            session_open_et=os.getenv("TRADE_ENTRY_START_ET", "09:35"),
             max_spread_pct=_envf("TRADE_MAX_SPREAD_PCT", 12.0),
             max_quote_age_seconds=_envf("TRADE_MAX_QUOTE_AGE_SEC", 20.0),
-            cooldown_seconds=_envi("TRADE_COOLDOWN_SEC", 30),
+            cooldown_seconds=_envi("TRADE_COOLDOWN_SEC", 900),
         )
 
 
@@ -234,6 +235,8 @@ def validate_entry(
         reasons.append("Market is not in RTH — no new entries.")
     else:
         mins = _now_et_minutes(now)
+        if mins < _hhmm_to_min(limits.session_open_et):
+            reasons.append(f"Before the entry window ({limits.session_open_et} ET).")
         if mins >= _hhmm_to_min(limits.no_new_trades_after_et):
             reasons.append(f"Past the no-new-trades cutoff ({limits.no_new_trades_after_et} ET).")
         if mins >= _hhmm_to_min(limits.session_close_et):
@@ -380,6 +383,8 @@ def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
         reasons.append("Market is not in RTH — no new strategy entries.")
     else:
         mins = _now_et_minutes(now)
+        if mins < _hhmm_to_min(limits.session_open_et):
+            reasons.append(f"Before the entry window ({limits.session_open_et} ET).")
         if mins >= _hhmm_to_min(limits.no_new_trades_after_et):
             reasons.append(f"Past the no-new-trades cutoff ({limits.no_new_trades_after_et} ET).")
     if last_order_epoch is not None and now_epoch is not None and now_epoch - last_order_epoch < limits.cooldown_seconds:

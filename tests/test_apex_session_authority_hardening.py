@@ -89,7 +89,11 @@ class TestSessionAuthorityHardening(unittest.TestCase):
                         self.assertEqual(
                             any('Exchange calendar' in r for r in decision.reasons),
                             not calendar_open)
-                        if calendar_open:
+                        # Calendar authority and the strategy's narrower entry
+                        # policy are separate gates.  A 09:30 calendar-open
+                        # timestamp is correctly blocked until APEX's 09:35
+                        # canonical entry window.
+                        if calendar_open and naive.time() >= dt.time(9, 35):
                             self.assertTrue(decision.allow, decision.reasons)
 
     def test_app_session_classifier_uses_actual_early_close(self):
