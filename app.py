@@ -14261,6 +14261,57 @@ try:
 except Exception as e:
     print(f"Flow Clusters registration unavailable (non-fatal): {e}", flush=True)
 
+# APEX 69.10.48 — QuantData confirmation and risk-policy closure.  This route
+# reuses the existing normalized QuantData tape and the canonical cluster
+# tracker.  It is GET-only, fail-closed, and has no broker/order side effects.
+try:
+    from engine.quantdata_confirmation_risk_routes import register_quantdata_confirmation_risk_routes
+    from engine.flow_classifier import classify_flow_events as _qd_classify
+    from engine.flow_clusters import build_flow_clusters as _qd_cluster
+    from engine.flow_confirmation import TRACKER as _QD_TRACKER, market_snapshot as _qd_market_snapshot
+
+    def _qd_closure_context():
+        try:
+            with STATE_LOCK:
+                lr = dict(STATE.get("last_result") or {})
+                tv = dict(TRADE_ASSISTANT_STATE.get("last_signal") or {})
+                risk_session = dict(TRADE_ASSISTANT_STATE.get("risk_session") or {})
+        except Exception:
+            lr, tv, risk_session = {}, {}, {}
+
+        clusters = []
+        try:
+            tape = _fcl_flow_tape([ASSISTANT_TICKER], 0.0)
+            rows = tape.get("rows") or []
+            spot = safe_float((lr.get("market_state") or {}).get("price"), None)
+            classified = _qd_classify(rows, spot=spot)
+            built = _qd_cluster(classified.get("events") or [])
+            events = {e.get("event_id"): e for e in classified.get("events") or []}
+            clusters = _QD_TRACKER.observe(
+                built.get("clusters") or [], events, _qd_market_snapshot(lr)
+            )
+        except Exception:
+            clusters = []
+
+        decision = lr.get("institutional_decision") or lr.get("decision") or {}
+        direction = (decision.get("direction") or decision.get("dominant_direction") or
+                     lr.get("direction") or lr.get("bias"))
+        gamma = (lr.get("gamma_context") or lr.get("gamma_levels") or
+                 lr.get("gamma_exposure") or lr.get("gamma") or {})
+        volatility = (lr.get("volatility") or lr.get("volatility_regime") or
+                      lr.get("regime") or {})
+        if isinstance(volatility, str):
+            volatility = {"status": volatility, "fresh": False}
+        return {"direction": direction, "flow_clusters": clusters,
+                "gamma": gamma if isinstance(gamma, dict) else {},
+                "volatility": volatility if isinstance(volatility, dict) else {},
+                "tradingview": tv, "risk_session": risk_session}
+
+    register_quantdata_confirmation_risk_routes(app, context_provider=_qd_closure_context)
+    print("APEX QuantData Confirmation/Risk Closure route registered (69.10.48).", flush=True)
+except Exception as e:
+    print(f"QuantData Confirmation/Risk Closure unavailable (non-fatal): {e}", flush=True)
+
 # APEX 9 Step 4 — Flow P/L routes. Reuses the SAME Polygon chain fetcher already
 # wired for the Trade Command Center (one chain per expiration+side, cached per
 # request) rather than opening a second path to the provider.
