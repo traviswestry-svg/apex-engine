@@ -1,4 +1,4 @@
-"""APEX 69.10.48.1 canonical runtime-context adapters.
+"""APEX 69.10.48.2 canonical live-evidence schema adapters.
 
 The adapter only selects and describes already-observed state.  It does not
 invent zeroes, infer a direction, fetch data, or acquire decision/execution
@@ -11,8 +11,8 @@ import datetime as dt
 import math
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
-VERSION = "69.10.48.1"
-SCHEMA_VERSION = "apex.quantdata_runtime_context.v1"
+VERSION = "69.10.48.2"
+SCHEMA_VERSION = "apex.quantdata_runtime_context.v2"
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -144,8 +144,20 @@ def build_runtime_context(
     phase9 = _mapping(active.get("phase9_last_readiness"))
     phase9_risk = _mapping(phase9.get("risk"))
     phase9_session = _mapping(active.get("phase9_session"))
+    portfolio_risk, portfolio_path = _first(lr, (
+        "portfolio_risk_intelligence", "portfolio_risk", "institutional_portfolio_risk.assessment",
+        "institutional_portfolio_risk", "risk_session",
+    ))
+    portfolio_risk = _mapping(portfolio_risk)
+    execution_risk, execution_path = _first(lr, (
+        "execution_readiness.risk", "trade_director.execution_readiness.risk",
+        "position_monitor.execution_readiness.risk",
+    ))
+    execution_risk = _mapping(execution_risk)
     risk_roots = {"phase9_risk": phase9_risk, "phase9_session": phase9_session,
-                  "signal": last_signal, "active": active, "decision": last_decision}
+                  "portfolio_risk": portfolio_risk, "execution_risk": execution_risk,
+                  "last_result": lr, "signal": last_signal, "active": active,
+                  "decision": last_decision}
 
     def risk_value(paths: Sequence[Tuple[str, str]], converter):
         for root_name, path in paths:
@@ -157,19 +169,26 @@ def build_runtime_context(
 
     proposed, proposed_source = risk_value((
         ("phase9_risk", "estimated_remaining_max_loss"),
+        ("execution_risk", "estimated_remaining_max_loss"),
         ("phase9_session", "proposed_risk"), ("signal", "proposed_risk"),
+        ("portfolio_risk", "proposed_risk"),
+        ("last_result", "portfolio_allocation.requested_risk_dollars"),
         ("decision", "proposed_risk"), ("decision", "trade_plan.proposed_risk"),
     ), _number)
     daily_pnl, pnl_source = risk_value((
         ("phase9_session", "daily_realized_pnl"), ("phase9_risk", "daily_realized_pnl"),
+        ("execution_risk", "daily_realized_pnl"),
+        ("portfolio_risk", "realized_pnl_today"), ("portfolio_risk", "daily_realized_pnl"),
         ("signal", "daily_realized_pnl"), ("active", "daily_realized_pnl"),
     ), _number)
     trades, trades_source = risk_value((
         ("phase9_session", "trades_today"), ("phase9_risk", "trades_today"),
+        ("execution_risk", "trades_today"), ("portfolio_risk", "trades_today"),
         ("signal", "trades_today"), ("signal", "trade_count"),
     ), _integer)
     last_trade, last_trade_source = risk_value((
         ("phase9_session", "last_trade_at"), ("signal", "last_trade_at"),
+        ("portfolio_risk", "last_trade_at"),
         ("active", "entry_time"), ("active", "opened_at"),
     ), lambda v: _timestamp(v).isoformat() if _timestamp(v) else None)
     risk = {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl,
@@ -179,6 +198,8 @@ def build_runtime_context(
                    "trades_today": trades_source, "last_trade_at": last_trade_source}
 
     clusters = [dict(x) for x in (flow_clusters or ()) if isinstance(x, Mapping)]
+    risk_observed_at = (_observed_at(phase9) or _observed_at(portfolio_risk) or
+                        _observed_at(execution_risk) or tv_stamp)
     diagnostics = {
         "direction": _diag(direction_path, direction_stamp, direction is not None, now, "CANONICAL_DIRECTION_UNAVAILABLE"),
         "flow_clusters": _diag("quantdata_tape.classifier.cluster_tracker", _timestamp(flow_observed_at).isoformat() if _timestamp(flow_observed_at) else None,
@@ -186,7 +207,10 @@ def build_runtime_context(
         "gamma": _diag(gamma_path, gamma_stamp, bool(gamma), now, "GAMMA_CONTEXT_UNAVAILABLE"),
         "volatility": _diag(volatility_path, vol_stamp, bool(volatility), now, "VOLATILITY_CONTEXT_UNAVAILABLE"),
         "tradingview": _diag("assistant_state.last_signal", tv_stamp, bool(tv), now, "TRADINGVIEW_SIGNAL_UNAVAILABLE"),
-        "risk_session": _diag(risk_source, _observed_at(phase9, tv_stamp), risk_available, now, "RISK_SESSION_INCOMPLETE"),
+        "risk_session": _diag({"fields": risk_source,
+                               "portfolio_path": portfolio_path,
+                               "execution_path": execution_path},
+                              risk_observed_at, risk_available, now, "RISK_SESSION_INCOMPLETE"),
     }
     return {
         "schema_version": SCHEMA_VERSION, "version": VERSION,

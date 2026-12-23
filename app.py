@@ -14267,7 +14267,7 @@ try:
 except Exception as e:
     print(f"Flow Clusters registration unavailable (non-fatal): {e}", flush=True)
 
-# APEX 69.10.48.1 — QuantData runtime-context and risk-policy closure. This route
+# APEX 69.10.48.2 — live-evidence schema alignment closure. This route
 # reuses the existing normalized QuantData tape and the canonical cluster
 # tracker.  It is GET-only, fail-closed, and has no broker/order side effects.
 try:
@@ -14313,7 +14313,7 @@ try:
         )
 
     register_quantdata_confirmation_risk_routes(app, context_provider=_qd_closure_context)
-    print("APEX QuantData Runtime Context/Risk Closure route registered (69.10.48.1).", flush=True)
+    print("APEX Live Evidence Schema Alignment Closure route registered (69.10.48.2).", flush=True)
 except Exception as e:
     print(f"QuantData Confirmation/Risk Closure unavailable (non-fatal): {e}", flush=True)
 

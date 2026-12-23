@@ -1,6 +1,6 @@
 {
   "apex_version": "69.10.48",
-  "build_name": "Runtime Context Wiring Closure",
+  "build_name": "Live Evidence Schema Alignment Closure",
   "release_series": "APEX 69",
   "application_entrypoint": "wsgi.py",
   "canonical_app": "app.py",

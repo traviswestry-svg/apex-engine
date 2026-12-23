@@ -76,7 +76,7 @@ def test_phase9_risk_is_preferred_over_webhook_fallback():
     assert context["risk_session"] == {"proposed_risk": 700.0,
                                         "daily_realized_pnl": -50.0,
                                         "trades_today": 0, "last_trade_at": None}
-    sources = context["input_diagnostics"]["risk_session"]["source"]
+    sources = context["input_diagnostics"]["risk_session"]["source"]["fields"]
     assert sources["proposed_risk"] == "phase9_risk.estimated_remaining_max_loss"
 
 
@@ -99,3 +99,55 @@ def test_stale_wired_direction_and_risk_fail_closed():
     assert "risk_policy" in result["blocking_reasons"]
     risk = next(g for g in result["gates"] if g["name"] == "risk_policy")
     assert "RISK_SESSION_STALE" in risk["evidence"]["unavailable_reasons"]
+
+
+def test_canonical_strike_range_is_aligned_to_distinct_strikes():
+    context = {
+        "direction": "BULLISH",
+        "flow_clusters": [{**_cluster(), "strikes": [], "strike_range": [7315.0, 7320.0]}],
+        "gamma": {"status": "AVAILABLE", "observed_at": NOW.isoformat(),
+                  "call_wall": 7400, "put_wall": 7200, "price": 7317},
+        "volatility": {"status": "NORMAL", "observed_at": NOW.isoformat()},
+        "tradingview": {"signal": "CALL", "observed_at": NOW.isoformat()},
+        "risk_session": {"proposed_risk": 500, "daily_realized_pnl": 0,
+                         "trades_today": 0},
+    }
+    result = evaluate(context, now=NOW)
+    sweep = next(g for g in result["gates"] if g["name"] == "sweep_persistence")
+    assert sweep["evidence"]["distinct_strikes"] == 2
+    assert sweep["evidence"]["strike_span_points"] == 5.0
+    assert sweep["passed"] is True
+
+
+def test_gamma_requires_valid_ordered_key_levels_not_just_fresh_payload():
+    context = {
+        "direction": "BULLISH", "flow_clusters": [_cluster()],
+        "gamma": {"status": "AVAILABLE", "observed_at": NOW.isoformat(),
+                  "gamma": {"call_wall": 0, "put_wall": 0, "zero_gamma": 0},
+                  "price": 7317},
+        "volatility": {"status": "NORMAL", "observed_at": NOW.isoformat()},
+        "tradingview": {"signal": "CALL", "observed_at": NOW.isoformat()},
+        "risk_session": {"proposed_risk": 500, "daily_realized_pnl": 0,
+                         "trades_today": 0},
+    }
+    result = evaluate(context, now=NOW)
+    gamma = next(g for g in result["gates"] if g["name"] == "gamma_key_levels")
+    assert gamma["passed"] is False
+    assert "CALL_PUT_WALLS_UNAVAILABLE_OR_UNORDERED" in gamma["evidence"]["validation_reasons"]
+
+
+def test_canonical_portfolio_risk_fields_are_aligned_without_zero_inference():
+    stamp = NOW.astimezone(dt.timezone.utc).isoformat()
+    context = build_runtime_context(
+        last_result={"updated_at": stamp,
+                     "portfolio_risk_intelligence": {
+                         "observed_at": stamp, "realized_pnl_today": -75,
+                         "trades_today": 1, "last_trade_at": (NOW-dt.timedelta(minutes=20)).isoformat()},
+                     "portfolio_allocation": {"requested_risk_dollars": 850}},
+        assistant_state={}, active_position={}, now=NOW,
+    )
+    assert context["risk_session"] == {
+        "proposed_risk": 850.0, "daily_realized_pnl": -75.0,
+        "trades_today": 1, "last_trade_at": (NOW-dt.timedelta(minutes=20)).astimezone(dt.timezone.utc).isoformat(),
+    }
+    assert context["input_diagnostics"]["risk_session"]["available"] is True

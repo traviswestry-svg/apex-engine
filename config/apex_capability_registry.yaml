@@ -5,9 +5,9 @@ capabilities:
     description: "Fail-closed confirmation of an existing SPX thesis using persistent QuantData multi-strike flow, post-flow SPX/ES response, fresh gamma/volatility context, TradingView agreement, and canonical risk limits."
     canonical_modules: [engine.quantdata_runtime_context, engine.quantdata_confirmation_risk_policy, engine.quantdata_confirmation_risk_routes, engine.execution.trade_risk_guard, app]
     status: shadow_research_only
-    version: "69.10.48.1"
+    version: "69.10.48.2"
     inputs: [existing_canonical_spx_direction, quantdata_classified_flow_clusters, post_cluster_spx_es_confirmation, gamma_key_levels, volatility_regime, tradingview_webhook, risk_session]
-    outputs: [canonical_runtime_context, source_age_availability_diagnostics, deterministic_confirmation_gates, blocking_reasons, not_evaluated_market_gates, canonical_risk_policy_snapshot, json_safe_unavailable_risk]
+    outputs: [canonical_runtime_context, live_strike_range_alignment, gamma_key_level_validation, canonical_portfolio_risk_alignment, source_age_availability_diagnostics, deterministic_confirmation_gates, blocking_reasons, not_evaluated_market_gates, canonical_risk_policy_snapshot, json_safe_unavailable_risk]
     api_routes: [/api/quantdata/confirmation-risk-closure]
     decision_authority: none
     execution_authority: none
@@ -15,7 +15,7 @@ capabilities:
     broker_mutation: false
     creates_signals: false
     automatic_order_submission: false
-    guardrails: [canonical_source_selection_only, no_missing_value_inference, valid_json_only, after_hours_market_gates_not_evaluated, existing_direction_required, three_print_minimum, two_distinct_strikes_minimum, post_flow_price_confirmation_required, fresh_gamma_required, fresh_volatility_required, tradingview_agreement_required, entry_window_0935_1130_end_exclusive, max_risk_per_trade_2000, max_daily_loss_1000, max_trades_per_day_3, cooldown_seconds_900, max_hold_seconds_300, human_confirmation_required, live_order_routing_disabled, fail_closed]
+    guardrails: [spx_market_open_0930, entry_warmup_five_minutes, canonical_strike_range_schema, canonical_source_selection_only, no_missing_value_inference, valid_json_only, outside_entry_window_gates_not_evaluated, existing_direction_required, three_print_minimum, two_distinct_strikes_minimum, post_flow_price_confirmation_required, fresh_gamma_required, ordered_call_put_walls_required, invalid_zero_gamma_not_counted, fresh_volatility_required, tradingview_agreement_required, entry_window_0935_1130_end_exclusive, max_risk_per_trade_2000, max_daily_loss_1000, max_trades_per_day_3, cooldown_seconds_900, max_hold_seconds_300, human_confirmation_required, live_order_routing_disabled, fail_closed]
   canonical_settlement_identity_decision_gamma_linkage_closure:
     description: "Exact registered feature-sample excursion recovery from later real P/L observations plus decision-time gamma identity propagation from the composition input."
     canonical_modules: [engine.flow_pl_store, engine.flow_pl_pipeline, engine.historical_evidence_lifecycle, app]
