@@ -36,7 +36,8 @@ def _context(now=None):
         "volatility": {"status": "NORMAL", "observed_at": stamp},
         "tradingview": {"signal": "CALL", "observed_at": stamp},
         "risk_session": {"proposed_risk": 1500, "daily_realized_pnl": -100,
-                         "trades_today": 1},
+                         "trades_today": 1,
+                         "last_trade_at": (now - dt.timedelta(minutes=20)).isoformat()},
     }
 
 
@@ -110,7 +111,10 @@ def test_time_window_is_start_inclusive_end_exclusive():
     assert evaluate(_context(dt.datetime(2026, 12, 22, 9, 35, tzinfo=ET)),
                     now=dt.datetime(2026, 12, 22, 9, 35, tzinfo=ET))["all_required_gates_passed"]
     end = dt.datetime(2026, 12, 22, 11, 30, tzinfo=ET)
-    assert "time_of_day" in evaluate(_context(end), now=end)["blocking_reasons"]
+    result = evaluate(_context(end), now=end)
+    assert "time_of_day" in result["blocking_reasons"]
+    assert {"existing_direction", "sweep_persistence", "spx_es_price_confirmation",
+            "gamma_key_levels", "volatility_filter", "tradingview_webhook"}.issubset(result["not_evaluated"])
 
 
 def test_all_risk_lockouts_are_enforced():

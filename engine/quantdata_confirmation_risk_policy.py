@@ -1,4 +1,4 @@
-"""APEX 69.10.48 QuantData confirmation and canonical risk-policy closure.
+"""APEX 69.10.48.1 QuantData confirmation and runtime-policy closure.
 
 This module is deliberately pure and fail-closed.  It confirms (or rejects)
 an already-existing SPX thesis; it never originates direction, submits an
@@ -7,12 +7,13 @@ order, changes a broker, or promotes research into production authority.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 from typing import Any, Dict, Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
-VERSION = "69.10.48"
-SCHEMA_VERSION = "apex.quantdata_confirmation_risk_policy.v1"
+VERSION = "69.10.48.1"
+SCHEMA_VERSION = "apex.quantdata_confirmation_risk_policy.v2"
 EASTERN = ZoneInfo("America/New_York")
 
 
@@ -30,6 +31,30 @@ def _i(value: Any, default: int = 0) -> int:
         return default
 
 
+def _optional_f(value: Any) -> Optional[float]:
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_i(value: Any) -> Optional[int]:
+    parsed = _optional_f(value)
+    return None if parsed is None else int(parsed)
+
+
+def _json_safe(value: Any) -> Any:
+    """Remove non-standard NaN/Infinity values from the public response."""
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _envf(name: str, default: float) -> float:
     return _f(os.getenv(name), default)
 
@@ -40,7 +65,7 @@ def _envi(name: str, default: int) -> int:
 
 def canonical_policy() -> Dict[str, Any]:
     """One bounded policy contract shared by confirmation and execution guard."""
-    return {
+    return _json_safe({
         "version": VERSION,
         "entry_window_start_et": os.getenv("TRADE_ENTRY_START_ET", "09:35"),
         "entry_window_end_et": os.getenv("TRADE_NO_NEW_AFTER_ET", "11:30"),
@@ -56,7 +81,7 @@ def canonical_policy() -> Dict[str, Any]:
         "max_cluster_duration_seconds": _envi("QUANTDATA_MAX_CLUSTER_DURATION_SEC", 300),
         "max_strike_span_points": _envf("QUANTDATA_MAX_STRIKE_SPAN_POINTS", 20.0),
         "max_evidence_age_seconds": _envi("QUANTDATA_MAX_EVIDENCE_AGE_SEC", 90),
-    }
+    })
 
 
 def _direction(value: Any) -> Optional[str]:
@@ -92,8 +117,12 @@ def _fresh(record: Mapping[str, Any], now: dt.datetime, maximum: int) -> bool:
     return -5 <= (now.astimezone(dt.timezone.utc) - parsed.astimezone(dt.timezone.utc)).total_seconds() <= maximum
 
 
-def _gate(name: str, passed: bool, reason: str, evidence: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    return {"name": name, "passed": bool(passed), "reason": reason, "evidence": evidence or {}}
+def _gate(name: str, passed: Optional[bool], reason: str,
+          evidence: Optional[Dict[str, Any]] = None, status: Optional[str] = None) -> Dict[str, Any]:
+    resolved = status or ("PASS" if passed is True else "FAIL" if passed is False else "NOT_EVALUATED")
+    return {"name": name, "status": resolved,
+            "passed": True if resolved == "PASS" else False if resolved == "FAIL" else None,
+            "reason": reason, "evidence": evidence or {}}
 
 
 def _cluster_evidence(clusters: Iterable[Mapping[str, Any]], direction: str, policy: Mapping[str, Any]) -> Dict[str, Any]:
@@ -130,11 +159,12 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     now = now or dt.datetime.now(EASTERN)
     now = now.replace(tzinfo=EASTERN) if now.tzinfo is None else now.astimezone(EASTERN)
     direction = _direction(context.get("direction"))
+    diagnostics = context.get("input_diagnostics") if isinstance(context.get("input_diagnostics"), Mapping) else {}
+    direction_diag = diagnostics.get("direction") if isinstance(diagnostics.get("direction"), Mapping) else {}
+    direction_age = _optional_f(direction_diag.get("age_seconds"))
+    direction_fresh = not direction_diag or (direction_diag.get("available") is True and
+        direction_age is not None and direction_age <= policy["max_evidence_age_seconds"])
     gates = []
-
-    gates.append(_gate("existing_direction", direction is not None,
-                       "An existing canonical SPX direction is required; this closure cannot originate one.",
-                       {"direction": direction}))
 
     start_h, start_m = map(int, str(policy["entry_window_start_et"]).split(":"))
     end_h, end_m = map(int, str(policy["entry_window_end_et"]).split(":"))
@@ -142,52 +172,80 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     in_window = start_h * 60 + start_m <= minute < end_h * 60 + end_m
     gates.append(_gate("time_of_day", in_window, "Entry window is 09:35–11:30 ET, end exclusive.", {"observed_at_et": now.isoformat()}))
 
+    def market_gate(name: str, passed: bool, reason: str, evidence: Optional[Dict[str, Any]] = None):
+        if not in_window:
+            return _gate(name, None, "Not evaluated outside the governed entry window.", evidence,
+                         status="NOT_EVALUATED")
+        return _gate(name, passed, reason, evidence)
+
+    gates.insert(0, market_gate("existing_direction", direction is not None and direction_fresh,
+                       "A fresh existing canonical SPX direction is required; this closure cannot originate one.",
+                       {"direction": direction, "source": direction_diag.get("source"),
+                        "age_seconds": direction_age}))
+
     cluster = _cluster_evidence(context.get("flow_clusters") or [], direction or "", policy)
     flow_ok = bool(cluster and cluster.get("prints", 0) >= policy["min_cluster_prints"] and
                    cluster.get("distinct_strikes", 0) >= policy["min_distinct_strikes"] and
                    cluster.get("strike_span_points", 0) <= policy["max_strike_span_points"] and
                    cluster.get("duration_seconds", 0) <= policy["max_cluster_duration_seconds"] and
                    cluster.get("flow_persistence_2m") is True)
-    gates.append(_gate("sweep_persistence", flow_ok,
+    gates.append(market_gate("sweep_persistence", flow_ok,
                        "Requires persistent same-direction flow: at least three prints across at least two strikes.", cluster))
     price_ok = bool(cluster and cluster.get("price_response_after_cluster") is True and cluster.get("es_confirmation") is True)
-    gates.append(_gate("spx_es_price_confirmation", price_ok,
+    gates.append(market_gate("spx_es_price_confirmation", price_ok,
                        "SPX response and ES confirmation must occur after the flow cluster.", cluster))
 
     gamma = context.get("gamma") or {}
     gamma_ok = isinstance(gamma, Mapping) and bool(gamma) and _fresh(gamma, now, policy["max_evidence_age_seconds"])
-    gates.append(_gate("gamma_key_levels", gamma_ok, "Fresh QuantData gamma/key-level context is required.", dict(gamma) if isinstance(gamma, Mapping) else {}))
+    gates.append(market_gate("gamma_key_levels", gamma_ok, "Fresh QuantData gamma/key-level context is required.", dict(gamma) if isinstance(gamma, Mapping) else {}))
 
     volatility = context.get("volatility") or {}
     vol_ok = isinstance(volatility, Mapping) and bool(volatility) and _fresh(volatility, now, policy["max_evidence_age_seconds"])
-    gates.append(_gate("volatility_filter", vol_ok, "A fresh, known volatility regime is required.", dict(volatility) if isinstance(volatility, Mapping) else {}))
+    gates.append(market_gate("volatility_filter", vol_ok, "A fresh, known volatility regime is required.", dict(volatility) if isinstance(volatility, Mapping) else {}))
 
     tv = context.get("tradingview") or {}
     tv_direction = _direction(tv.get("direction") or tv.get("signal") or tv.get("action")) if isinstance(tv, Mapping) else None
     tv_ok = bool(direction and tv_direction == direction and _fresh(tv, now, policy["max_evidence_age_seconds"]))
-    gates.append(_gate("tradingview_webhook", tv_ok, "A fresh TradingView webhook must agree with the existing direction.", {"direction": tv_direction}))
+    gates.append(market_gate("tradingview_webhook", tv_ok, "A fresh TradingView webhook must agree with the existing direction.", {"direction": tv_direction}))
 
     risk = context.get("risk_session") or {}
-    proposed = _f(risk.get("proposed_risk"), float("inf"))
-    daily_pnl = _f(risk.get("daily_realized_pnl"), 0.0)
-    trades = _i(risk.get("trades_today"), 0)
+    proposed = _optional_f(risk.get("proposed_risk"))
+    daily_pnl = _optional_f(risk.get("daily_realized_pnl"))
+    trades = _optional_i(risk.get("trades_today"))
     last_trade = _when(risk.get("last_trade_at"))
-    cooldown_ok = last_trade is None or (now.astimezone(dt.timezone.utc) - last_trade.astimezone(dt.timezone.utc)).total_seconds() >= policy["cooldown_seconds"]
-    risk_ok = proposed <= policy["max_risk_per_trade"] and daily_pnl > -abs(policy["max_daily_loss"]) and trades < policy["max_trades_per_day"] and cooldown_ok
+    cooldown_ok = (trades == 0 and last_trade is None) or (last_trade is not None and
+        (now.astimezone(dt.timezone.utc) - last_trade.astimezone(dt.timezone.utc)).total_seconds() >= policy["cooldown_seconds"])
+    unavailable = []
+    if proposed is None: unavailable.append("PROPOSED_RISK_UNAVAILABLE")
+    if daily_pnl is None: unavailable.append("DAILY_REALIZED_PNL_UNAVAILABLE")
+    if trades is None: unavailable.append("TRADES_TODAY_UNAVAILABLE")
+    if trades not in (None, 0) and last_trade is None: unavailable.append("LAST_TRADE_AT_UNAVAILABLE")
+    risk_diag = diagnostics.get("risk_session") if isinstance(diagnostics.get("risk_session"), Mapping) else {}
+    risk_age = _optional_f(risk_diag.get("age_seconds"))
+    if risk_diag and (risk_diag.get("available") is not True or risk_age is None or
+                      risk_age > policy["max_evidence_age_seconds"]):
+        unavailable.append("RISK_SESSION_STALE")
+    risk_ok = (not unavailable and proposed <= policy["max_risk_per_trade"] and
+               daily_pnl > -abs(policy["max_daily_loss"]) and
+               trades < policy["max_trades_per_day"] and cooldown_ok)
     gates.append(_gate("risk_policy", risk_ok,
                        "Risk must remain within $2,000/trade, $1,000 daily loss, three trades/day, and 15-minute cooldown.",
-                       {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl, "trades_today": trades, "cooldown_clear": cooldown_ok}))
+                       {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl,
+                        "trades_today": trades, "last_trade_at": risk.get("last_trade_at"),
+                        "cooldown_clear": cooldown_ok, "unavailable_reasons": unavailable}))
 
-    failed = [g["name"] for g in gates if not g["passed"]]
-    return {
+    failed = [g["name"] for g in gates if g["status"] == "FAIL"]
+    not_evaluated = [g["name"] for g in gates if g["status"] == "NOT_EVALUATED"]
+    return _json_safe({
         "schema_version": SCHEMA_VERSION, "apex_version": VERSION,
         "state": "CONFIRMED" if not failed else "BLOCKED",
         "all_required_gates_passed": not failed, "direction": direction,
-        "gates": gates, "blocking_reasons": failed, "policy": policy,
+        "gates": gates, "blocking_reasons": failed, "not_evaluated": not_evaluated,
+        "input_diagnostics": dict(diagnostics), "policy": policy,
         "mode": "SHADOW_RESEARCH_ONLY", "production_effect": "NONE",
         "creates_signal": False, "changes_trade_decisions": False,
         "execution_authority": False, "may_send_order": False,
         "broker_mutation": False, "live_order_routing_enabled": False,
         "human_confirmation_required": True,
-    }
+    })
 
