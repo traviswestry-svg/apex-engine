@@ -1,6 +1,6 @@
 {
   "apex_version": "69.10.48",
-  "build_name": "QuantData Confirmation and Risk Policy Closure",
+  "build_name": "Runtime Context Wiring Closure",
   "release_series": "APEX 69",
   "application_entrypoint": "wsgi.py",
   "canonical_app": "app.py",
