@@ -1,4 +1,4 @@
-"""APEX 69.10.48.1 QuantData confirmation and runtime-policy closure.
+"""APEX 69.10.48.2 live-evidence schema alignment closure.
 
 This module is deliberately pure and fail-closed.  It confirms (or rejects)
 an already-existing SPX thesis; it never originates direction, submits an
@@ -12,8 +12,8 @@ import os
 from typing import Any, Dict, Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
-VERSION = "69.10.48.1"
-SCHEMA_VERSION = "apex.quantdata_confirmation_risk_policy.v2"
+VERSION = "69.10.48.2"
+SCHEMA_VERSION = "apex.quantdata_confirmation_risk_policy.v3"
 EASTERN = ZoneInfo("America/New_York")
 
 
@@ -131,14 +131,21 @@ def _cluster_evidence(clusters: Iterable[Mapping[str, Any]], direction: str, pol
         if _direction(cluster.get("direction") or cluster.get("directional_interpretation") or cluster.get("bias")) != direction:
             continue
         strikes = cluster.get("strikes") or []
+        # The canonical flow-cluster schema publishes [low, high].  Earlier
+        # closure builds only recognized an expanded strikes array or separate
+        # min/max keys, producing distinct_strikes=0 for valid live clusters.
+        if not strikes and isinstance(cluster.get("strike_range"), (list, tuple)):
+            strikes = list(cluster.get("strike_range") or [])[:2]
         if not strikes:
             lo, hi = cluster.get("strike_min"), cluster.get("strike_max")
             strikes = [v for v in (lo, hi) if v is not None]
-        distinct = len({_f(v) for v in strikes})
+        numeric_strikes = [v for v in (_optional_f(x) for x in strikes) if v is not None]
+        distinct = len(set(numeric_strikes))
         prints = _i(cluster.get("number_of_prints", cluster.get("print_count", cluster.get("count", 0))))
-        span = _f(cluster.get("strike_span", cluster.get("strike_range", 0)))
-        if not span and strikes:
-            span = max(map(_f, strikes)) - min(map(_f, strikes))
+        span = _optional_f(cluster.get("strike_span"))
+        if span is None and numeric_strikes:
+            span = max(numeric_strikes) - min(numeric_strikes)
+        span = span if span is not None else 0.0
         duration = _f(cluster.get("duration_seconds", cluster.get("cluster_duration_seconds", 0)))
         confirmation = ((cluster.get("post_cluster_confirmation") or {}).get("confirmation") or cluster.get("confirmation") or {})
         persistence = confirmation.get("flow_persistence_2m") is True
@@ -151,6 +158,33 @@ def _cluster_evidence(clusters: Iterable[Mapping[str, Any]], direction: str, pol
         if not best or prints > best.get("prints", 0):
             best = candidate
     return best
+
+
+def _gamma_level_evidence(gamma: Mapping[str, Any]) -> Dict[str, Any]:
+    nested = gamma.get("gamma") if isinstance(gamma.get("gamma"), Mapping) else {}
+    def number(*values: Any) -> Optional[float]:
+        for value in values:
+            parsed = _optional_f(value)
+            if parsed is not None:
+                return parsed
+        return None
+    call_wall = number(gamma.get("call_wall"), nested.get("call_wall"))
+    put_wall = number(gamma.get("put_wall"), nested.get("put_wall"))
+    zero_gamma = number(gamma.get("zero_gamma"), nested.get("zero_gamma"))
+    spot = number(gamma.get("price"), gamma.get("spot"), gamma.get("stock_price"), nested.get("spot"))
+    positive = [v for v in (call_wall, put_wall, zero_gamma) if v is not None and v > 0]
+    walls_ordered = call_wall is not None and put_wall is not None and call_wall > put_wall > 0
+    spot_bracketed = spot is None or (walls_ordered and put_wall <= spot <= call_wall)
+    reasons = []
+    if not walls_ordered: reasons.append("CALL_PUT_WALLS_UNAVAILABLE_OR_UNORDERED")
+    if not spot_bracketed: reasons.append("SPOT_OUTSIDE_DECLARED_WALLS")
+    if zero_gamma is None or zero_gamma <= 0: reasons.append("ZERO_GAMMA_UNAVAILABLE")
+    return {"call_wall": call_wall, "put_wall": put_wall,
+            "zero_gamma": zero_gamma if zero_gamma and zero_gamma > 0 else None,
+            "spot": spot, "valid_distinct_key_levels": len(set(positive)),
+            "walls_ordered": walls_ordered, "spot_bracketed": spot_bracketed,
+            "validation_reasons": reasons,
+            "valid": bool(walls_ordered and spot_bracketed and len(set(positive)) >= 2)}
 
 
 def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
@@ -170,7 +204,10 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     end_h, end_m = map(int, str(policy["entry_window_end_et"]).split(":"))
     minute = now.hour * 60 + now.minute
     in_window = start_h * 60 + start_m <= minute < end_h * 60 + end_m
-    gates.append(_gate("time_of_day", in_window, "Entry window is 09:35–11:30 ET, end exclusive.", {"observed_at_et": now.isoformat()}))
+    gates.append(_gate("time_of_day", in_window,
+                       "SPX opens at 09:30 ET; APEX entries begin at 09:35 after a five-minute warm-up and end at 11:30 ET.",
+                       {"observed_at_et": now.isoformat(), "spx_market_open_et": "09:30",
+                        "entry_warmup_seconds": 300}))
 
     def market_gate(name: str, passed: bool, reason: str, evidence: Optional[Dict[str, Any]] = None):
         if not in_window:
@@ -196,8 +233,13 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
                        "SPX response and ES confirmation must occur after the flow cluster.", cluster))
 
     gamma = context.get("gamma") or {}
-    gamma_ok = isinstance(gamma, Mapping) and bool(gamma) and _fresh(gamma, now, policy["max_evidence_age_seconds"])
-    gates.append(market_gate("gamma_key_levels", gamma_ok, "Fresh QuantData gamma/key-level context is required.", dict(gamma) if isinstance(gamma, Mapping) else {}))
+    gamma_levels = _gamma_level_evidence(gamma) if isinstance(gamma, Mapping) else {"valid": False}
+    gamma_ok = (isinstance(gamma, Mapping) and bool(gamma) and
+                _fresh(gamma, now, policy["max_evidence_age_seconds"]) and
+                gamma_levels.get("valid") is True)
+    gates.append(market_gate("gamma_key_levels", gamma_ok,
+                       "Fresh, ordered QuantData call/put walls with at least two valid key levels are required.",
+                       gamma_levels))
 
     volatility = context.get("volatility") or {}
     vol_ok = isinstance(volatility, Mapping) and bool(volatility) and _fresh(volatility, now, policy["max_evidence_age_seconds"])
@@ -228,7 +270,7 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     risk_ok = (not unavailable and proposed <= policy["max_risk_per_trade"] and
                daily_pnl > -abs(policy["max_daily_loss"]) and
                trades < policy["max_trades_per_day"] and cooldown_ok)
-    gates.append(_gate("risk_policy", risk_ok,
+    gates.append(market_gate("risk_policy", risk_ok,
                        "Risk must remain within $2,000/trade, $1,000 daily loss, three trades/day, and 15-minute cooldown.",
                        {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl,
                         "trades_today": trades, "last_trade_at": risk.get("last_trade_at"),
