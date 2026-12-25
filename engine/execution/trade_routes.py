@@ -243,6 +243,18 @@ def register_trade_routes(
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.route("/api/paper/traderspost/supervised-preview", methods=["POST"])
+    def _tp_paper_supervised_preview():
+        if not _tp_paper_authorized():
+            return jsonify({"ok": False, "error": "unauthorized"}), 403
+        candidate = request.get_json(silent=True)
+        if not isinstance(candidate, dict):
+            return jsonify({"ok": False, "error": "candidate JSON object required"}), 400
+        from engine.execution.supervised_paper_preview import preview
+        response = jsonify(preview(candidate))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.route("/api/paper/traderspost/dispatch", methods=["POST"])
     def _tp_paper_dispatch():
         # Same operator-token enforcement as the read-only probe.
