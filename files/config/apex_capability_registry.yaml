@@ -1,0 +1,1205 @@
+schema_version: apex.capability_registry.v1
+apex_version: 69.10.50
+capabilities:
+  execution_safety_point_in_time_integrity_closure:
+    description: "Opening-authority quarantine, durable webhook claims, event-time gates, isolated directional labels, and offline exact-contract quote replay."
+    status: shadow_research_only
+    version: "69.10.50"
+    canonical_modules: [engine.execution.safety_policy_691050, engine.point_in_time_691050, engine.execution.point_in_time_replay_691050, engine.tv_webhook_guard, engine.execution.trade_routes]
+    api_routes: [/api/paper/traderspost/quote-replay]
+    decision_authority: none
+    execution_authority: none
+    automatic_order_submission: false
+    broker_mutation: false
+    production_effect: EVIDENCE_INTEGRITY_ONLY
+  quantdata_confirmation_and_risk_policy_closure:
+    description: "Fail-closed confirmation of an existing SPX thesis using persistent QuantData multi-strike flow, post-flow SPX/ES response, fresh gamma/volatility context, TradingView agreement, and canonical risk limits."
+    canonical_modules: [engine.quantdata_runtime_context, engine.quantdata_confirmation_risk_policy, engine.quantdata_confirmation_risk_routes, engine.execution.trade_risk_guard, app]
+    status: shadow_research_only
+    version: "69.10.48.2"
+    inputs: [existing_canonical_spx_direction, quantdata_classified_flow_clusters, post_cluster_spx_es_confirmation, gamma_key_levels, volatility_regime, tradingview_webhook, risk_session]
+    outputs: [canonical_runtime_context, live_strike_range_alignment, gamma_key_level_validation, canonical_portfolio_risk_alignment, source_age_availability_diagnostics, deterministic_confirmation_gates, blocking_reasons, not_evaluated_market_gates, canonical_risk_policy_snapshot, json_safe_unavailable_risk]
+    api_routes: [/api/quantdata/confirmation-risk-closure]
+    decision_authority: none
+    execution_authority: none
+    production_effect: NONE
+    broker_mutation: false
+    creates_signals: false
+    automatic_order_submission: false
+    guardrails: [spx_market_open_0930, entry_warmup_five_minutes, canonical_strike_range_schema, canonical_source_selection_only, no_missing_value_inference, valid_json_only, outside_entry_window_gates_not_evaluated, existing_direction_required, three_print_minimum, two_distinct_strikes_minimum, post_flow_price_confirmation_required, fresh_gamma_required, ordered_call_put_walls_required, invalid_zero_gamma_not_counted, fresh_volatility_required, tradingview_agreement_required, entry_window_0935_1130_end_exclusive, max_risk_per_trade_1500, max_daily_loss_1000, max_trades_per_day_3, cooldown_seconds_900, max_hold_seconds_300, human_confirmation_required, live_order_routing_disabled, fail_closed]
+  canonical_settlement_identity_decision_gamma_linkage_closure:
+    description: "Exact registered feature-sample excursion recovery from later real P/L observations plus decision-time gamma identity propagation from the composition input."
+    canonical_modules: [engine.flow_pl_store, engine.flow_pl_pipeline, engine.historical_evidence_lifecycle, app]
+    status: active_evidence_integrity
+    version: "69.10.17"
+    outputs: [exact_sample_excursion_recovery, decision_time_gamma_identity_propagation]
+    decision_authority: none
+    execution_authority: none
+    production_effect: EVIDENCE_INTEGRITY_ONLY
+    guardrails: [no_sample_id_reconstruction, no_coarse_latest_identity_fallback, real_forward_pl_only, no_historical_gamma_reconstruction, no_latest_gamma_substitution]
+  settlement_reconciliation_gamma_linkage_production_closure:
+    description: "Durable last-settlement reconciliation plus release-scoped canonical gamma linkage observability."
+    canonical_modules: [engine.flow_settlement_scheduler, engine.operational_runtime, engine.evidence_accumulation_routes, engine.evidence_pipeline]
+    status: active_observability
+    version: "69.10.15"
+    outputs: [durable_last_settlement, settlement_diagnostic_source, release_scoped_gamma_linkage]
+    decision_authority: none
+    execution_authority: none
+    production_effect: OBSERVABILITY_ONLY
+    guardrails: [no_synthetic_evidence, no_historical_gamma_reconstruction, no_latest_gamma_substitution, no_settlement_rule_relaxation, no_automatic_promotion]
+  canonical_gamma_evidence_identity_decision_time_provenance:
+    description: "Deterministic gamma snapshot identity, bounded source provenance, freshness/continuity integrity, and immutable decision-time linkage."
+    canonical_modules: [engine.gamma_transition, engine.historical_evidence_lifecycle, engine.evidence_pipeline, engine.outcome_grader, engine.trigger_observatory, engine.evidence_eligibility]
+    deployed_modules: [engine.gamma_transition, engine.historical_evidence_lifecycle, engine.evidence_pipeline, engine.outcome_grader, engine.trigger_observatory, engine.evidence_eligibility, engine.dynamic_state, app]
+    status: active_evidence_integrity
+    version: "69.10.14"
+    inputs: [existing_gamma_output, gamma_term_structure, gamma_path, canonical_decisions, canonical_triggers, canonical_grading_results]
+    outputs: [canonical_gamma_snapshot_id, gamma_snapshot_deduplication, gamma_freshness_state, gamma_continuity_state, decision_time_gamma_linkage, trigger_gamma_linkage, frozen_gamma_evidence, grading_gamma_provenance, gamma_linkage_readiness]
+    api_routes: [/api/dynamic-state, /api/learning/evidence-lifecycle, /api/triggers/history, /api/triggers/trade-view]
+    persistence: [canonical_db_gamma_observational_snapshots, apex_evidence_pipeline_decisions, trigger_observatory_observed_trade_triggers]
+    decision_authority: none
+    behavioral_authority: evidence_eligibility_only
+    execution_authority: none
+    automatic_calibration_activation: false
+    production_effect: EVIDENCE_INTEGRITY_ONLY
+    guardrails: [deterministic_identity, canonical_serialization, duplicate_safe, provider_metadata_not_fabricated, provider_timestamp_distinguished_from_apex_parse_time, out_of_order_observations_not_current_authority, market_closed_aging_not_live_feed_failure, exact_decision_time_snapshot_reference, no_latest_gamma_substitution_for_historical_decisions, reconstructed_replayed_backfilled_not_live_observed, legacy_missing_linkage_explicit_unknown, bounded_transition_lineage, bounded_decision_evidence, existing_eligibility_engine_reused, no_parallel_grading_system, no_separate_gamma_outcome_store, no_trade_calls, no_direction_change, no_position_sizing_change, no_execution_authority, no_automatic_calibration_activation]
+  universal_trade_trigger_observatory:
+    canonical_module: engine.trigger_observatory
+    deployed_modules: [engine.trigger_observatory, engine.trigger_observatory_routes, engine.outcome_grader, app]
+    status: observational
+    version: "69.10.1"
+    inputs: [tradingview_pine_signals, canonical_trade_decisions, failed_breakdown_entry_eligibility, canonical_spx_price, canonical_grading_results, decision_time_session_intelligence, decision_time_trade_risk_guard_entry_window_policy, persisted_actionability_inputs]
+    outputs: [durable_trigger_chronology, five_minute_price_excursions, canonical_outcome_links, canonical_decision_id_linkage, blocked_reason_visibility, trigger_effectiveness_summary, trade_visualization, learning_readiness_surface, calibration_readiness_verification, observation_maturation_diagnostic, manual_power_etrade_handoff, predictive_effectiveness_validation, calibration_fragmentation_diagnostics, calibration_context_diversity_audit, confidence_reliability_audit, cross_cohort_decomposition, session_conditioned_reliability, decision_class_effectiveness, release_cohort_attribution, context_capture_integrity, source_present_only_context_backfill, predictive_metadata_join_diagnostics, metadata_parse_isolation, context_coverage_truth_state, session_conditioned_abstention_regret, blocker_effectiveness_validation, persisted_observation_timing, potential_blocker_regret_classification, five_minute_observation_integrity, late_observation_exclusion, window_missed_classification, canonical_grader_horizon_verification, explicit_target_threshold_recovery, actionability_window_capture, counterfactual_regret_qualification, no_explicit_blocker_diagnostics, recommendation_layer_blocker_attribution, target_absence_provenance, decision_time_entry_risk_policy_capture, actionability_capture_field_provenance, actionability_capture_readiness, string_recommendation_capture, pregrade_live_actionability_capture_audit, capture_lifecycle_attribution]
+    api_routes: [/api/triggers/capability, /api/triggers/history, /api/triggers/effectiveness, /api/triggers/trade-view, /api/triggers/learning-readiness, /api/triggers/predictive-validation, /api/triggers/abstention-regret, /api/triggers/counterfactual-regret, /api/triggers/actionability-capture-readiness, /api/triggers/observation-integrity, /api/triggers/context-backfill]
+    decision_authority: none
+    execution_authority: none
+    production_effect: OBSERVATIONAL_ONLY
+    captures_blocked_triggers: true
+    observation_window_seconds: 300
+    manual_etrade_handoff: true
+    automatic_order_submission: false
+    broker_mutation: false
+    retention_governance_version: "69.10.9"
+    retention_days_default: 30
+    evidence_payload_max_bytes_default: 32768
+    guardrails: [all_genuine_triggers_observed, trigger_retention_explicit_apply_only, trigger_open_rows_protected, trigger_unlinked_rows_protected, canonical_grade_required_for_prune, no_automatic_trigger_prune, bounded_future_trigger_evidence_payload, immutable_source_event_identity, duplicate_safe, blocked_triggers_retained, canonical_outcome_linkage_observational_only, trigger_statistics_do_not_auto_promote_policy, trade_visualization_observational_only, persisted_prices_only, premium_values_never_fabricated, human_confirmation_required, live_option_chain_selection_required, no_decision_authority, no_execution_authority, no_broker_mutation, predictive_validation_observational_only, predictive_validation_no_auto_calibration, ordinal_confidence_not_probability, probability_metrics_disabled_without_probability_contract, context_quality_deficiency_observational_only, missing_boolean_not_false, source_provenance_required, context_backfill_explicit_apply_only, context_backfill_never_infers_missing_source, metadata_join_failure_cannot_clear_valid_rows, partial_context_recovery_not_full_health, abstention_regret_observational_only, potential_regret_not_execution_proof, movement_threshold_persisted_source_only, no_threshold_inference, late_samples_excluded_from_five_minute_metrics, late_first_sample_not_terminal_observed, regret_requires_in_window_excursion, generic_level_threshold_inference_disabled, historical_actionability_requires_persisted_window, current_cutoff_reference_not_historical_proof, no_independent_disqualifier_required_for_counterfactual_regret, counterfactual_regret_no_behavioral_authority, entry_risk_policy_capture_observational_only, entry_risk_policy_capture_does_not_change_limits, legacy_actionability_never_backfilled, actionability_capture_missing_source_not_inferred, pregrade_live_capture_observational_only, zero_graded_rows_not_capture_failure, live_capture_audit_no_backfill, live_capture_audit_no_policy_inference]
+
+
+  historical_evidence_payload_dependency_compaction_readiness:
+    canonical_module: engine.historical_payload_compaction
+    deployed_modules: [engine.historical_payload_compaction, engine.storage_retention, scripts.apex_storage_maintenance]
+    status: read_only_dependency_audit
+    version: "69.10.10"
+    inputs: [trigger_observatory_evidence_json, evidence_pipeline_snapshot_json, source_verified_payload_consumers, current_bounded_storage_projections]
+    outputs: [bounded_compaction_readiness_audit, source_verified_dependency_contract, sampled_logical_reduction_projection, exhaustive_operator_read_only_projection, rewrite_blockers]
+    api_routes: [/api/admin/storage/audit]
+    operator_cli: scripts/apex_storage_maintenance.py payload-compaction-readiness
+    decision_authority: none
+    execution_authority: none
+    production_effect: OPERATIONS_ONLY
+    guardrails: [read_only, no_historical_rewrite, no_canonical_evidence_delete, no_vacuum, no_filesystem_reclaim_promise, payload_values_not_exposed, full_payload_consumer_blocks_destructive_trigger_rewrite, snapshot_fallback_consumers_block_destructive_decision_rewrite, immutable_archival_sidecar_required_before_lossy_rewrite, no_decision_authority, no_execution_authority]
+
+  immutable_historical_evidence_archive_projection_foundation:
+    canonical_module: engine.historical_payload_archive
+    deployed_modules: [engine.historical_payload_archive, engine.historical_payload_compaction, engine.storage_retention, scripts.apex_storage_maintenance]
+    status: operations_foundation
+    version: "69.10.11"
+    inputs: [trigger_observatory_evidence_json, evidence_pipeline_snapshot_json, current_bounded_storage_projections, source_verified_dependency_contract]
+    outputs: [immutable_compressed_archive_sidecar, source_sha256_integrity, exact_round_trip_verification, bounded_operator_archive, archive_status, shadow_read_validation, critical_capacity_write_block]
+    api_routes: [/api/admin/storage/audit]
+    operator_cli: scripts/apex_storage_maintenance.py
+    decision_authority: none
+    execution_authority: none
+    production_effect: OPERATIONS_ONLY
+    guardrails: [additive_archive_only, no_canonical_source_rewrite, no_canonical_source_delete, no_archive_update, no_archive_delete, explicit_apply_required_for_archive_write, dry_run_default, critical_capacity_blocks_archive_write, zlib_compressed_archive, source_sha256_required, exact_byte_round_trip_required, shadow_validation_does_not_redirect_production_reads, no_mass_compaction, no_vacuum, no_filesystem_reclaim_promise, no_decision_authority, no_execution_authority]
+
+
+  historical_payload_archive_pagination_complete_shadow_validation_closure:
+    canonical_module: engine.historical_payload_archive
+    deployed_modules: [engine.historical_payload_archive, scripts.apex_storage_maintenance]
+    status: operations_foundation
+    version: "69.10.13"
+    inputs: [immutable_historical_payload_archive, canonical_trigger_evidence, canonical_decision_snapshots]
+    outputs: [resumable_next_unarchived_batches, archive_completion_counts, paginated_exact_shadow_validation, complete_coverage_observability]
+    operator_cli: scripts.apex_storage_maintenance.py
+    decision_authority: none
+    execution_authority: none
+    production_effect: OPERATIONS_ONLY
+    guardrails: [max_500_rows_per_invocation, deterministic_source_order, additive_archive_only, no_canonical_source_rewrite, no_canonical_source_delete, exact_byte_round_trip_required, explicit_apply_required_for_archive_write, shadow_validation_read_only, no_production_read_redirect, no_vacuum, no_decision_authority, no_execution_authority]
+
+  scanner_process_authority_cross_process_health_truth_closure:
+    canonical_module: engine.scanner_runtime_truth
+    deployed_modules: [engine.scanner_runtime_truth, scanner_worker, app]
+    status: production_observability
+    version: "69.10.12"
+    inputs: [durable_scanner_process_heartbeat, scanner_process_completion_runtime, web_process_local_scanner_state]
+    outputs: [canonical_scanner_process_authority, authoritative_completion_runtime, authoritative_scan_in_progress, process_phase, process_pid, explicit_fallback_source]
+    api_routes: [/health]
+    decision_authority: none
+    execution_authority: none
+    production_effect: OBSERVABILITY_ONLY
+    guardrails: [fresh_heartbeat_establishes_process_authority_even_before_scanner_started, fresh_process_false_not_overridden_by_web_local_true, stale_or_missing_heartbeat_never_proves_process_health, process_completion_truth_authoritative_when_fresh, no_scanner_cadence_change, no_scan_logic_change, no_decision_authority, no_execution_authority]
+
+  failed_breakdown_lifecycle_intelligence:
+    canonical_module: engine.failed_breakdown_lifecycle
+    deployed_modules: [engine.failed_breakdown_lifecycle, engine.failed_breakdown_lifecycle_routes, app]
+    status: observational
+    version: "69.7.0"
+    inputs: [canonical_spx_price, governed_levels, optional_tick_momentum, optional_microstructure_absorption]
+    outputs: [persistent_failed_breakdown_lifecycle, chronological_events, advisory_entry_eligibility, level_to_level_targets]
+    api_routes: [/api/failed-breakdown/capability, /api/failed-breakdown/state, /api/failed-breakdown/history, /api/failed-breakdown/observe]
+    decision_authority: none
+    execution_authority: none
+    production_effect: OBSERVATIONAL_ONLY
+    scanner_owned_capture: true
+    automatic_promotion: false
+    external_statistics_assumed_true: false
+    guardrails: [post_decision_capture, no_decision_authority, no_execution_authority, no_automatic_promotion, chronological_evidence_only, missing_evidence_stays_missing, production_observe_route_scanner_owned]
+
+  dynamic_gamma_evidence_eligibility:
+    canonical_module: engine.evidence_eligibility
+    deployed_modules: [engine.gamma, engine.dynamic_state, engine.evidence_eligibility, engine.decision_reasoning_contracts, engine.dynamic_state_routes, app]
+    status: production_decision_quality
+    version: "69.8.0"
+    inputs: [gamma_exposure_by_expiration, expected_move_when_available, engine_opinions, flow_independence, event_phase]
+    outputs: [gamma_capacity, gamma_structure_durability, evidence_eligibility, effective_independent_evidence]
+    api_routes: [/api/dynamic-state]
+    decision_authority: bounded_consensus_weighting
+    execution_authority: none
+    production_effect: DECISION_QUALITY_ONLY
+    expected_move_required_for_capacity: true
+    fabricated_expected_move_allowed: false
+    flow_double_discount_allowed: false
+    eligibility_states: [FULL, DISCOUNTED, CONTEXT_ONLY, WATCH_ONLY, INELIGIBLE]
+    eligibility_evaluator_failure_state: INELIGIBLE
+    eligibility_evaluator_failure_weight_factor: 0.0
+    eligibility_evaluator_failure_observable: true
+
+  multi_horizon_tick_momentum_intelligence:
+    canonical_module: engine.tick_momentum
+    deployed_modules: [engine.tick_momentum, engine.tick_momentum_store, engine.tick_momentum_routes, engine.tick_momentum_feed, engine.market_microstructure_ingest, scanner_worker, app]
+    status: observational
+    version: "69.6.2"
+    inputs: [licensed_individual_es_mes_transactions, production_massive_polygon_futures_trades, optional_real_trade_batch_from_microstructure_bridge]
+    outputs: [tick_horizon_states, signed_alignment_score, horizon_disagreement, bounded_bucket_history]
+    api_routes: [/api/tick-momentum/capability, /api/tick-momentum/health, /api/tick-momentum/probe, /api/tick-momentum/state, /api/tick-momentum/history, /api/tick-momentum/ingest]
+    horizons: [233, 512, 1000, 2000]
+    decision_authority: none
+    execution_authority: none
+    production_effect: NONE
+    observational_only: true
+    individual_transactions_required: true
+    aggregate_bars_allowed_as_ticks: false
+    l2_mbo_depth_equivalent: false
+    synthetic_depth_allowed: false
+    automatic_promotion: false
+    human_promotion_required_for_future_influence: true
+    persistence:
+      classification: CANONICAL_OBSERVATIONAL_STATE
+      module: engine.tick_momentum_store
+      connection_policy: engine.persistence
+      high_consequence_state: false
+      decision_authority: none
+      execution_authority: none
+    pine_contract:
+      shared_states: [BULL, BEAR, NEUTRAL]
+      shared_alignment_states: [STRONG_BULL, BULL, MIXED, BEAR, STRONG_BEAR]
+      server_to_pine_direct_variable_bridge: false
+    production_feed:
+      module: engine.tick_momentum_feed
+      owner: scanner_worker
+      provider_family: MASSIVE_POLYGON_FUTURES_TRADES
+      endpoint: /futures/v1/trades/{ticker}
+      aggregate_bars_allowed: false
+      cursor_dedup_required: true
+      failure_mode: observable_fail_soft
+      response_diagnostics: [provider_http_status, provider_content_type, provider_response_bytes, provider_response_kind, provider_error_code, provider_error_message, provider_request_host, credential_source, entitlement_state]
+      api_key_exposed: false
+      explicit_caller_credential_preserved: true
+      diagnostic_probe_outside_rth: true
+      diagnostic_probe_ingests_evidence: false
+      diagnostic_probe_persists_state: false
+    guardrails: [observational_only, no_decision_authority, no_execution_authority, production_effect_none, genuine_transactions_only, aggregate_bars_not_ticks, not_l2_mbo_depth, no_synthetic_depth, no_automatic_promotion, human_promotion_required_for_future_influence, separate_from_microstructure_evidence_store, scanner_owned_production_trade_feed, cursor_dedup_required, feed_failures_do_not_change_trade_decisions, provider_http_diagnostics_secret_safe, explicit_provider_credential_not_clobbered, outside_rth_probe_is_diagnostic_only, diagnostic_probe_never_ingests_or_persists_evidence]
+  decision_evidence_storage_amplification_closure:
+    canonical_module: engine.evidence_pipeline
+    deployed_modules: [engine.evidence_pipeline, engine.storage_retention, engine.historical_evidence_lifecycle, engine.outcome_grader, engine.decision_outcome_attribution]
+    status: active
+    version: "69.4.4"
+    inputs: [canonical_decision_snapshot, institutional_decision_object, persistent_evidence_ledger]
+    outputs: [bounded_persisted_decision_snapshot, decision_storage_amplification_audit]
+    api_routes: [/api/admin/storage/audit]
+    decision_authority: none
+    execution_authority: none
+    production_effect: STORAGE_SHAPE_ONLY
+    guardrails: [no_trade_decision_change, no_execution_authority_change, no_grade_eligibility_change, source_snapshot_hash_preserved, no_automatic_historical_rewrite, no_canonical_evidence_delete, audit_payload_values_not_exposed]
+  live_flow_excursion_invocation_closure:
+    canonical_module: engine.feature_store_writer
+    deployed_modules: [engine.flow_pl_pipeline, engine.feature_store_writer, engine.flow_pl_store, scanner_worker, app]
+    status: active
+    version: "69.10.5"
+    inputs: [real_live_flow_marks, sealed_feature_samples, exact_persisted_feature_sample_id, canonical_sample_identity_map]
+    outputs: [canonical_sample_excursion, scanner_capture_telemetry, pre_persistence_skip_diagnostics, canonical_identity_integrity_diagnostics]
+    api_routes: [/api/learning/evidence-lifecycle]
+    decision_authority: none
+    execution_authority: none
+    production_effect: OBSERVATIONAL_LEARNING_ONLY
+    guardrails: [post_feature_persistence_capture, feature_writer_owned_capture, source_stage_capture_forbidden, production_defer_disabled, exact_persisted_sample_id_only, identity_registration_verified, pre_persistence_skips_not_capture_failures, legacy_missing_feature_counter_not_rewritten, canonical_capture_counter_forward_only, no_historical_backfill, no_synthetic_pl, no_settlement_relaxation, no_decision_authority, no_execution_authority]
+  decision_time_replay_frame_availability_closure:
+    canonical_module: engine.live_active_level_publisher
+    deployed_modules: [engine.live_active_level_publisher, engine.feature_store_writer, app, scanner_worker]
+    status: active
+    version: "69.10.6"
+    inputs: [existing_live_spx_flow_snapshot, existing_live_volume_profile_bundle, existing_canonical_market_state_subset, sealed_flow_cluster_candidates]
+    outputs: [forward_only_spx_learning_replay_frames, replay_frame_availability_telemetry, canonical_feature_persistence_opportunity]
+    api_routes: [/health, /api/learning/evidence-lifecycle]
+    decision_authority: none
+    execution_authority: none
+    production_effect: OBSERVATIONAL_LEARNING_ONLY
+    guardrails: [reuse_existing_provider_inputs, no_second_provider_path, no_future_frame_join, no_staleness_relaxation, no_synthetic_context, no_historical_backfill, missing_context_fail_closed, feature_writer_retains_point_in_time_guard, no_decision_authority, no_execution_authority]
+
+  market_microstructure_governance_truth_closure:
+    canonical_module: engine.market_microstructure
+    deployed_modules: [engine.market_microstructure, engine.market_microstructure_ingest, engine.market_microstructure_store, engine.market_microstructure_calibration, engine.market_microstructure_routes]
+    status: observational
+    version: "69.4.2"
+    subsystem_version: "68.9.0"
+    inputs: [licensed_es_l2_mbo_depth, aggressor_classified_trades, explicit_microstructure_outcomes]
+    outputs: [microstructure_analysis, bounded_depth_history, rolling_cvd, liquidity_heatmap, shadow_calibration, promotion_readiness]
+    api_routes: [/api/microstructure/capability, /api/microstructure/health, /api/microstructure/analyze, /api/microstructure/ingest, /api/microstructure/state, /api/microstructure/history, /api/microstructure/heatmap, /api/microstructure/integrity, /api/microstructure/calibration, /api/microstructure/promotion-readiness, /api/microstructure/shadow-confirmation, /api/microstructure/outcomes]
+    decision_authority: none
+    execution_authority: none
+    production_effect: NONE
+    observational_only: true
+    real_l2_mbo_required: true
+    synthetic_depth_allowed: false
+    aggregate_futures_bars_are_depth_substitute: false
+    shadow_calibration_only: true
+    automatic_promotion: false
+    operator_approval_alone_activates_production: false
+    persistence:
+      classification: SPECIALIZED_OBSERVATIONAL_BUFFER
+      module: engine.market_microstructure_store
+      canonical_high_consequence_persistence_required: false
+      direct_sqlite_exception_approved: true
+      high_consequence_state: false
+      decision_authority: none
+      execution_authority: none
+    guardrails: [observational_only, no_decision_authority, no_execution_authority, production_effect_none, licensed_real_depth_only, no_synthetic_depth, aggregate_bars_not_depth, shadow_calibration_only, no_automatic_promotion, human_promotion_required_for_any_future_activation, preserve_separate_evidence_stores]
+    future_integration_note: Decision Outcome Attribution and Microstructure Shadow Calibration measure related phenomena in separate stores; reconciliation is deferred and must not merge stores or activate production influence without an explicitly approved future build.
+  production_flow_hook_pre_governance_capture:
+    canonical_module: engine.historical_evidence_lifecycle
+    status: active
+    version: "69.4.1"
+    inputs: [persisted_flow_feature_sample, live_flow_mark, institutional_thesis, final_execution_action]
+    outputs: [canonical_sample_identity_map, canonical_sample_excursion, observational_decision_snapshot]
+    api_routes: [/api/learning/evidence-lifecycle]
+    decision_authority: none
+    execution_authority: none
+  live_excursion_wiring_decision_eligibility:
+    canonical_module: engine.flow_pl_pipeline
+    status: active
+    version: "69.4.0"
+    inputs: [live_flow_cluster, canonical_feature_sample, real_theoretical_pl, institutional_decision_object]
+    outputs: [canonical_sample_excursion, decision_eligibility_reason]
+    api_routes: [/api/learning/evidence-lifecycle]
+    decision_authority: none
+    execution_authority: none
+  evening_recap_import_boundary:
+    canonical_module: engine.evening_recap_service
+    status: active
+    version: "69.3.3"
+    inputs: [morning_archive, completed_session_bars]
+    outputs: [evening_recap]
+    api_routes: [/api/evening-recap, /api/evening-recap/history]
+    decision_authority: none
+    execution_authority: none
+  dashboard_presentation_reliability:
+    canonical_module: app
+    status: active
+    version: "69.3.2"
+    inputs: [premium_discipline, mission_control, institutional_similarity, historical_readiness]
+    outputs: [operator_readable_cards, fail_soft_advisory_status, bounded_technical_details]
+    api_routes: [/api/premium_discipline/command-center, /apex_os/all, /apex_os/premium_discipline, /apex_os/historical_readiness]
+    decision_authority: none
+    execution_authority: none
+  unified_all_components_dashboard:
+    canonical_module: app
+    status: active
+    version: "69.3.2"
+    inputs: [mission_control, execution_os, institutional_decision, chart_data, flow, market_story, levels, flow_tape, replay, signal_log]
+    outputs: [single_screen_workspace]
+    api_routes: [/apex_os/all, /apex_dashboard]
+    decision_authority: none
+  api_explorer:
+    canonical_module: engine.operations_routes
+    status: active
+    version: 48.1.0
+    inputs: [flask_route_registry, capability_registry]
+    outputs: [endpoint_inventory, openapi_inventory, developer_console]
+    api_routes: [/api/endpoints, /api/endpoints/search, /api/endpoints/stats, /api/endpoints/openapi]
+    decision_authority: none
+  release_manifest:
+    canonical_module: engine.release_manifest
+    status: active
+    version: "68.6.0"
+    inputs: [environment, capability_registry]
+    outputs: [release_manifest]
+    api_routes: [/api/version, /api/release-manifest]
+    decision_authority: none
+  breadth_regime:
+    canonical_module: engine.breadth_regime
+    status: active
+    version: "66.9.0"
+    inputs: [bpspx_observation, bpspx_history, canonical_context]
+    outputs: [breadth_regime_state, horizon_influence, dashboard_band]
+    api_routes: [/api/breadth-regime/status, /api/breadth-regime/diagnostics]
+    decision_authority: none
+  canonical_decision_snapshot:
+    canonical_module: engine.canonical_decision
+    status: compatibility
+    version: 47.0.2
+    inputs: [institutional_os_composition]
+    outputs: [legacy_canonical_decision_snapshot, feature_vector]
+    api_routes: [/api/decision-snapshot/latest]
+    decision_authority: none
+    note: Superseded as decision authority by engine.institutional_decision_object; retained only for historical/test compatibility.
+  canonical_institutional_decision:
+    canonical_module: engine.institutional_decision_object
+    status: active
+    version: 66.3.2
+    inputs: [normalized_engine_opinions, normalized_acceptance, correlation_aware_consensus, raw_conviction, graded_history_maturity, execution_intelligence, thesis_lifecycle]
+    outputs: [institutional_decision_v3, institutional_thesis, evidence_conflict_matrix]
+    api_routes: [/api/institutional-decision, /api/institutional-consensus, /api/institutional-conviction, /api/institutional-narrative, /api/institutional-thesis, /api/institutional-thesis/history]
+    decision_authority: canonical
+    compatibility: Legacy decision/narrative modules may adapt to this contract but must not independently synthesize authoritative consensus or conviction.
+  institutional_thesis_lifecycle:
+    canonical_module: engine.thesis_lifecycle
+    status: active
+    version: 66.3.2
+    inputs: [canonical_institutional_thesis_candidate, explicit_invalidation_inputs, current_market_price, session_state]
+    outputs: [persisted_thesis_state, thesis_transition_events, structured_invalidation_evaluation]
+    api_routes: [/api/institutional-thesis, /api/institutional-thesis/history]
+    decision_authority: none
+    guardrails: [no_direction_synthesis, no_conviction_synthesis, explicit_hard_invalidation_only, ambiguous_soft_triggers_fail_closed, append_only_transition_events, no_closed_weekend_junk_records]
+  decision_reasoning_normalization:
+    canonical_module: engine.decision_reasoning_contracts
+    status: active
+    version: 69.8.0
+    inputs: [primitive_engine_outputs]
+    outputs: [engine_opinions, acceptance_result, correlation_aware_consensus]
+    decision_authority: none
+    guardrails: [missing_data_abstains, neutral_not_abstain, unknown_not_neutral, configured_decorrelation_not_historical_claim, eligibility_evaluator_failure_fails_closed, eligibility_failure_never_increases_consensus_authority]
+  legacy_institutional_decision_adapter:
+    canonical_module: engine.institutional_decision_engine
+    status: compatibility
+    version: 13.0.0_INSTITUTIONAL_DECISION_ENGINE
+    inputs: [canonical_institutional_decision, legacy_component_diagnostics]
+    outputs: [legacy_institutional_decision_response]
+    api_routes: [/api/institutional-decision/status, /api/institutional-decision/diagnostics, /api/institutional-decision/scenarios, /api/institutional-decision/evidence, /api/institutional-decision/strategy]
+    decision_authority: none
+    note: Legacy response shape retained; authoritative consensus, conviction, thesis and actionability come from engine.institutional_decision_object.
+  evidence_readiness:
+    canonical_module: engine.evidence_pipeline
+    status: active
+    version: 47.0.3
+    inputs: [canonical_decision_snapshot, grading_records]
+    outputs: [evidence_readiness]
+    api_routes: [/api/evidence-readiness]
+    decision_authority: none
+  automatic_outcome_grader:
+    canonical_module: engine.outcome_grader
+    status: active
+    version: 47.0.4
+    inputs: [stored_decisions, forward_price_samples]
+    outputs: [graded_outcomes, exclusion_reasons]
+    api_routes: [/api/outcome-grader/run, /api/outcome-grader/summary]
+    decision_authority: none
+  market_narrative:
+    canonical_module: engine.market_narrative
+    status: active
+    version: 45.0.0
+    inputs: [canonical_decision_snapshot]
+    outputs: [market_narrative]
+    decision_authority: advisory
+    note: Legacy/advisory narrative surface; authoritative institutional reasoning is engine.institutional_decision_object via engine.institutional_narrative normalization.
+  adaptive_learning:
+    canonical_module: engine.adaptive_learning
+    status: shadow
+    version: 46.0.0
+    inputs: [graded_outcomes, feature_vector]
+    outputs: [bounded_weight_proposals]
+    decision_authority: advisory
+  legacy_engine_app:
+    canonical_module: engine.app
+    status: quarantined
+    version: legacy
+    decision_authority: none
+    note: Root app.py remains the canonical production application for APEX 47.
+
+  evidence_pipeline_trace:
+    canonical_module: engine.evidence_pipeline_trace
+    status: active
+    version: "47.0.6"
+    inputs: [recommendation_ledger, canonical_decision_snapshot, outcome_grader, adaptive_learning]
+    outputs: [pipeline_trace, first_blocker, lifecycle_counts]
+    api_routes: [/api/evidence-pipeline/trace]
+    decision_authority: none
+
+  production_observability:
+    canonical_module: engine.production_observability
+    status: active
+    version: "48.1.0"
+    component_version: "10.1.0_PRODUCTION_OBSERVABILITY"
+    inputs: [runtime_metrics, capability_registry, canonical_release_manifest]
+    outputs: [system_metrics, system_readiness, integration_health]
+    api_routes: [/api/system/metrics, /api/system/readiness]
+    decision_authority: none
+
+  decision_evidence_pipeline:
+    canonical_module: engine.decision_evidence_pipeline
+    status: active
+    version: "48.2.0"
+    inputs: [recommendation_ledger, governed_terminal_events]
+    outputs: [flow_features, apex_signals, flow_labels, evidence_readiness]
+    api_routes: [/api/evidence-pipeline/readiness, /api/evidence-pipeline/backfill]
+    decision_authority: none
+    guardrails: [no_proxy_outcomes, immutable_pre_decision_features, terminal_economics_required]
+
+  canonical_execution_boundary_65_7:
+    canonical_module: engine.execution.canonical_execution
+    status: active
+    version: "66.2.0"
+    inputs: [broker_preview_id, current_order_intent, current_risk_state]
+    outputs: [risk_revalidated_broker_submission, duplicate_submission_block]
+    api_routes: [/api/trade/spx/place-entry]
+    decision_authority: execution
+
+  hlce_single_owner_65_7:
+    canonical_module: engine.historical_level_calibration
+    status: active
+    version: 66.9.0
+    inputs: [scanner_process, institutional_os_snapshot]
+    outputs: [historical_level_observations, transition_learning]
+    api_routes: [/api/level-calibration/status, /api/level-calibration/statistics, /api/level-calibration/probabilities]
+    decision_authority: advisory
+
+  historical_effectiveness_observatory:
+    canonical_module: engine.historical_effectiveness_observatory
+    status: active
+    version: "66.7.0"
+    inputs: [governed_graded_outcomes, canonical_decision_snapshots, trade_horizon_intelligence]
+    outputs: [effectiveness_metrics, horizon_breakdowns, setup_breakdowns, regime_breakdowns]
+    api_routes: [/api/effectiveness, /apex_os/effectiveness]
+    decision_authority: none
+    guardrails: [read_only, governed_terminal_outcomes_only, no_horizon_inference_from_elapsed_time]
+
+  confidence_calibration_audit:
+    canonical_module: engine.confidence_calibration_audit
+    status: active
+    version: "66.8.0"
+    inputs: [historical_effectiveness_records, stated_confidence, governed_outcomes]
+    outputs: [brier_score, log_loss, calibration_error, reliability_buckets, drift]
+    api_routes: [/api/effectiveness/confidence-calibration, /apex_os/confidence-calibration]
+    decision_authority: none
+    guardrails: [read_only, advisory_reference_probability_only, no_automatic_recalibration]
+
+  quantitative_edge_validation:
+    canonical_module: engine.quantitative_edge_validation
+    status: active
+    version: "1.0.0"
+    inputs: [canonical_decision_snapshots, governed_300_second_spx_outcomes, frozen_decision_time_context]
+    outputs: [research_cohorts, chronological_partition, nonoverlapping_window_metrics, context_coverage, session_uncertainty, evidence_exclusions]
+    api_routes: [/api/research/quantitative-edge-validation, /api/research/quantitative-edge-validation/capability, /apex_os/quantitative-edge-validation]
+    decision_authority: none
+    guardrails: [read_only, no_new_signals, no_regrading, no_option_pnl_proxy, no_automatic_calibration, separate_abstentions, no_execution_authority]
+
+  canonical_persistence:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "67.0.0"
+    inputs: [sqlite_database_paths, persistence_policy]
+    outputs: [canonical_connections, transaction_boundaries, persistence_diagnostics]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, staged_store_migration]
+
+  silent_degradation_observability:
+    canonical_module: engine.silent_degradation_observability
+    status: active
+    version: "67.1.0"
+    inputs: [nonfatal_exceptions, fallback_paths, authority_suppression]
+    outputs: [degradation_events, recurrence_counts, degradation_dashboard]
+    api_routes: [/api/diagnostics/degradations, /apex_os/degradations]
+    decision_authority: none
+    guardrails: [best_effort_only, memory_fallback, never_raise_into_caller]
+
+  architecture_integrity:
+    canonical_module: engine.architecture_integrity
+    status: active
+    version: "67.2.0"
+    inputs: [release_manifest, capability_registry, source_tree, flask_route_registry]
+    outputs: [architecture_inventory, identity_drift, missing_modules, duplicate_routes, cleanup_violations]
+    api_routes: [/api/architecture-integrity, /apex_os/architecture-integrity]
+    decision_authority: none
+    guardrails: [read_only, no_runtime_mutation, no_execution_authority]
+
+  canonical_persistence_migration_wave2:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "67.3.0"
+    inputs: [decision_stores, learning_stores, calibration_stores, governance_stores, evidence_stores]
+    outputs: [canonical_sqlite_connections, standardized_busy_handling, standardized_wal_policy, standardized_foreign_keys]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, no_model_logic_change, staged_migration]
+
+
+  canonical_persistence_migration_wave3:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "67.5.0"
+    inputs: [execution_stores, risk_stores, position_lifecycle_stores]
+    outputs: [canonical_sqlite_connections, standardized_busy_handling, standardized_wal_policy, standardized_foreign_keys]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, no_trading_logic_change, no_risk_rule_change, no_execution_authority_change, staged_migration]
+
+  decision_state_persistence_policy_closure:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "67.6.0"
+    inputs: [institutional_thesis_state, canonical_session_context, range_projection_history, legacy_operational_sqlite_adapter]
+    outputs: [canonical_decision_state_connections, unified_sqlite_policy, observable_range_history_fallbacks]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, no_decision_logic_change, no_execution_authority_change, compatibility_adapter_only, staged_migration]
+
+  decision_evidence_lifecycle_persistence_closure:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "67.7.0"
+    inputs: [director_directives, advisory_execution_lifecycles, institutional_data_quality, recommendation_ledger, trade_director_market_memory, institutional_intent, session_allocation, flow_pl_history, institutional_expectancy_history, liquidity_outcome_history]
+    outputs: [canonical_decision_evidence_connections, canonical_lifecycle_connections, observable_nonfatal_persistence_fallbacks]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, no_decision_logic_change, no_eligibility_rule_change, no_execution_authority_change, staged_migration, observability_only]
+
+  research_replay_reporting_persistence_closure:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "67.8.0"
+    inputs: [evening_recap_archive, report_review_archive, evidence_audit, evidence_accumulation_observatory, institutional_research, historical_readiness, institutional_replay, institutional_research_labs, institutional_similarity]
+    outputs: [canonical_research_connections, canonical_replay_connections, canonical_reporting_connections, canonical_read_only_diagnostics]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, no_research_logic_change, no_replay_logic_change, no_reporting_logic_change, no_decision_authority_change, no_execution_authority_change, preserve_read_only_diagnostics, staged_migration]
+
+  post_persistence_architecture_audit:
+    canonical_module: engine.post_persistence_architecture_audit
+    status: active
+    version: "68.0.0"
+    inputs: [canonical_release_manifest, capability_registry, source_tree, remaining_sqlite_sites, architecture_integrity]
+    outputs: [persistence_debt_inventory, consequence_tiers, competing_policy_sites, recommended_next_action]
+    api_routes: [/api/post-persistence-architecture-audit, /apex_os/post-persistence-architecture-audit]
+    decision_authority: none
+    guardrails: [read_only, no_runtime_mutation, no_database_mutation, no_decision_authority, no_execution_authority, staged_review_only]
+
+  final_high_consequence_persistence_closure:
+    canonical_module: engine.canonical_persistence
+    status: active
+    version: "68.0.0"
+    inputs: [decision_state_stores, confidence_attribution, market_state, order_flow, feature_store, level_transition, trade_director_change_control, trade_director_data_lineage, premium_strategy_state]
+    outputs: [canonical_high_consequence_connections, closed_high_consequence_persistence_debt]
+    decision_authority: none
+    guardrails: [no_schema_migration, no_database_relocation, no_trading_logic_change, no_risk_rule_change, no_decision_authority_change, no_execution_authority_change, preserve_specialized_infrastructure_semantics]
+
+  duplicate_route_integrity_closure:
+    canonical_module: engine.architecture_integrity
+    status: active
+    version: "67.9.1"
+    inputs: [source_tree, flask_route_declarations, declared_http_methods]
+    outputs: [method_aware_route_inventory, overlapping_method_duplicates, duplicate_route_details]
+    api_routes: [/api/architecture-integrity, /apex_os/architecture-integrity]
+    decision_authority: none
+    guardrails: [read_only, no_route_mutation, no_runtime_mutation, no_decision_authority, no_execution_authority, true_overlaps_remain_fail_closed]
+
+  silent_degradation_coverage_wave2:
+    canonical_module: engine.silent_degradation_observability
+    status: active
+    version: "67.4.0"
+    inputs: [execution_fallbacks, sizing_fallbacks, signal_callbacks, learning_fallbacks, promotion_audits, runtime_provider_failures, hlce_maintenance_failures]
+    outputs: [structured_degradation_events, authority_suppression_flags, recurrence_counts]
+    api_routes: [/api/diagnostics/degradations, /apex_os/degradations]
+    decision_authority: none
+    guardrails: [observability_only, never_raise_into_caller, no_execution_authority, fail_closed_authority_marking]
+
+  dynamic_state_intelligence:
+    canonical_module: engine.dynamic_state
+    status: active
+    version: "68.1.0"
+    inputs: [flow_excitation, gamma_path, gamma_term_structure, residual_pressure_memory, event_phase]
+    outputs: [dynamic_state]
+    api_routes: [/api/dynamic-state]
+    decision_authority: none
+    guardrails: [no_direction_generation, no_execution_authority, existing_capabilities_composed]
+
+  dynamic_state_alert_governance:
+    canonical_module: engine.dynamic_state_policy
+    status: active
+    version: "68.5.3"
+    inputs: [dynamic_state, proposed_direction, governed_calibration_activation]
+    outputs: [threshold_adjustment, conviction_penalty, consensus_penalty, alert_suppression, watch_only]
+    api_routes: [/api/dynamic-state]
+    decision_authority: advisory
+    guardrails: [directionally_non_generative, suppression_fail_closed, calibration_cannot_change_suppression, calibration_cannot_change_watch_only, no_execution_authority]
+
+  dynamic_state_outcome_calibration:
+    canonical_module: engine.dynamic_state_outcome_calibration
+    status: active
+    version: "68.5.3"
+    inputs: [immutable_dynamic_state_decision_context, governed_grading_results]
+    outputs: [outcome_linked_dynamic_state_calibration, sample_sufficiency]
+    api_routes: [/api/dynamic-state/calibration]
+    decision_authority: none
+    guardrails: [immutable_decision_time_context, no_automatic_threshold_mutation, no_execution_authority]
+
+  dynamic_state_calibration_governance:
+    canonical_module: engine.dynamic_state_calibration_governance
+    status: active
+    version: "68.5.3"
+    inputs: [dynamic_state_outcomes, independence_adjusted_samples]
+    outputs: [calibration_candidates, integrity_assessments, human_review_decisions]
+    api_routes: [/api/dynamic-state/calibration-governance]
+    decision_authority: none
+    guardrails: [minimum_sample_gate, effective_sample_gate, effect_size_gate, significance_gate, human_review_required, no_automatic_activation]
+
+  governed_calibration_activation:
+    canonical_module: engine.calibration_activation
+    status: active
+    version: "68.5.3"
+    inputs: [human_approved_calibration_candidate, candidate_integrity_hash, bounded_policy_proposal]
+    outputs: [active_calibration_adjustment, activation_provenance, rollback_record, eligibility_status, initialized_governance_store]
+    api_routes: [/api/dynamic-state/calibration-activation, /api/dynamic-state/calibration-governance/activate, /api/dynamic-state/calibration-governance/rollback]
+    decision_authority: advisory
+    guardrails: [manual_activation_only, bounded_numeric_adjustments, integrity_recheck, rollback_supported, writer_side_startup_initialization, get_routes_read_only, durable_render_store, no_direction_generation, no_suppression_mutation, no_watch_only_mutation, no_execution_authority]
+
+  calibration_truth_closure:
+    canonical_module: engine.post_persistence_architecture_audit
+    status: active
+    version: "68.5.3"
+    inputs: [canonical_release_manifest, capability_registry, engine_source_tree, root_app, direct_sqlite_inventory]
+    outputs: [truthful_release_identity, root_app_persistence_inventory, persistence_scope_diagnostics]
+    api_routes: [/api/post-persistence-architecture-audit, /apex_os/post-persistence-architecture-audit]
+    decision_authority: none
+    guardrails: [read_only_audit, root_app_in_scope, no_runtime_mutation, no_execution_authority]
+
+  decision_outcome_attribution:
+    canonical_module: engine.decision_outcome_attribution
+    status: active
+    version: "68.6.0"
+    inputs: [canonical_decision_snapshots, canonical_price_samples, governed_terminal_trade_outcomes, decision_time_gate_states]
+    outputs: [decision_lifecycle_attribution, abstention_counterfactuals, gate_effectiveness, entry_effectiveness, exit_capture_effectiveness]
+    api_routes: [/api/effectiveness, /api/effectiveness/attribution, /api/effectiveness/abstentions, /api/effectiveness/exits]
+    decision_authority: none
+    guardrails: [observational_only, abstention_counterfactuals_do_not_enter_calibration_grading_results, no_policy_auto_promotion, no_late_entry_fabrication, human_review_required_for_policy_change, no_execution_authority]
+
+  unified_historical_evidence_lifecycle:
+    version: 69.3.0
+    state: observational_only
+    routes:
+      - /api/learning/evidence-lifecycle
+    guarantees:
+      - canonical_decision_snapshot_capture
+      - real_spx_price_sampling_no_fabrication
+      - automatic_maturity_grading
+      - prior_session_flow_label_recovery
+      - canonical_flow_excursion_capture_by_feature_sample_id
+      - durable_excursion_capture_observability
+      - no_synthetic_excursion_backfill
+      - market_memory_observational_capture
+      - no_execution_authority
+
+  governed_storage_retention:
+    canonical_modules: [engine.storage_retention, engine.storage_capacity_policy, engine.operational_runtime]
+    deployed_modules: [engine.storage_retention, engine.storage_capacity_policy, engine.operational_runtime, engine.configuration_governance, app]
+    status: active_capacity_governance
+    version: "69.10.8"
+    inputs: [persistent_disk_inventory, canonical_capacity_policy, sqlite_page_allocation, sqlite_wal_state, evidence_pipeline_price_samples, pending_decision_floor, db_resilience_quarantine_artifacts]
+    outputs: [storage_retention_audit, canonical_capacity_state, database_table_footprint_audit, largest_database_ranking, operator_maintenance_plan, bounded_price_sample_prune, wal_checkpoint_result]
+    routes: [/api/admin/storage/audit]
+    route_access: application_wide_authenticated
+    operator_cli: scripts/apex_storage_maintenance.py
+    decision_authority: none
+    execution_authority: none
+    production_effect: OPERATIONS_ONLY
+    guardrails: [canonical_warn_threshold_25_pct_default, canonical_critical_threshold_15_pct_default, runtime_health_and_storage_audit_thresholds_aligned, no_automatic_delete, no_automatic_vacuum, active_database_unlink_forbidden, preserve_canonical_decisions, preserve_grading_results, preserve_flow_features, preserve_excursion_evidence, preserve_calibration_evidence, raw_trigger_observation_auto_prune_forbidden, human_approval_required_for_quarantine_cleanup, pending_decision_floor_protects_price_samples, sqlite_delete_does_not_promise_filesystem_reclaim, storage_audit_endpoint_read_only, storage_audit_endpoint_does_not_invoke_maintenance, operator_maintenance_dry_run_default, explicit_apply_required_for_mutation, no_decision_authority, no_execution_authority]
+  flow_surprise_gamma_transition_dynamics:
+    canonical_modules: [engine.flow_surprise, engine.gamma_transition]
+    deployed_modules: [engine.flow_clusters, engine.flow_surprise, engine.feature_store_writer, engine.gamma, engine.gamma_transition, engine.dynamic_state, app]
+    status: observational_learning_first
+    version: "69.10.3"
+    inputs: [canonical_flow_clusters, immutable_flow_features, existing_gamma_output, gamma_term_structure, gamma_path]
+    outputs: [flow_surprise_context, gamma_transition_dynamics, immutable_decision_time_context]
+    api_routes: [/api/flow_clusters, /api/dynamic-state]
+    decision_authority: none
+    behavioral_authority: none
+    execution_authority: none
+    automatic_calibration_activation: false
+    production_effect: NONE
+    persistence: [existing_flow_features_store, canonical_db_gamma_observational_snapshots]
+    guardrails: [canonical_cluster_identity_reused, no_duplicate_flow_cluster_engine, existing_gamma_engine_reused, no_duplicate_gamma_engine, no_duplicate_outcome_ledger, insufficient_history_fail_closed, stale_derivatives_rejected, no_flow_independence_double_discount, no_positive_conviction_authority, no_execution_authority]
+  canonical_live_flow_cluster_production_closure:
+    canonical_modules: [engine.flow_tape, engine.flow_classifier, engine.flow_clusters, engine.flow_pl_pipeline]
+    deployed_modules: [engine.flow_tape, engine.flow_classifier, engine.flow_clusters, engine.flow_pl_pipeline, app, scanner_worker]
+    status: active_observational_learning_path
+    version: "69.10.3"
+    inputs: [quantdata_consolidated_order_flow, provider_epoch_millisecond_trade_time, provider_trade_side_code]
+    outputs: [canonical_source_clusters, source_stage_diagnostics, scanner_flow_learning_runtime]
+    api_routes: [/api/flow_tape, /api/flow_pl, /api/learning/evidence-lifecycle]
+    decision_authority: none
+    behavioral_authority: none
+    execution_authority: none
+    automatic_calibration_activation: false
+    production_effect: OBSERVATIONAL_LEARNING_PIPELINE_ONLY
+    guardrails: [provider_time_normalized_without_synthesis, invalid_time_never_replaced_with_now, current_and_legacy_trade_side_vocabularies_supported, canonical_flow_cluster_engine_reused, no_duplicate_cluster_engine, no_cluster_qualification_relaxation, no_historical_backfill, no_synthetic_excursions, no_decision_authority, no_execution_authority]
+
+  cluster_greek_structure_multi_horizon_transition:
+    description: "Provider-grounded cluster Greek/concentration structure plus read-only 1m/5m/15m/30m gamma transition context."
+    canonical_modules: [engine.flow_tape, engine.flow_classifier, engine.flow_clusters, engine.gamma_transition, engine.multi_horizon_transition_context, engine.dynamic_state]
+    deployed_modules: [engine.flow_tape, engine.flow_classifier, engine.flow_clusters, engine.flow_clusters_routes, engine.gamma_transition, engine.multi_horizon_transition_context, engine.dynamic_state, engine.dynamic_state_routes, app]
+    status: observational_learning_first
+    version: "69.10.4"
+    inputs: [provider_supplied_flow_greeks_when_available, canonical_flow_clusters, canonical_gamma_observational_snapshots, existing_flow_surprise, optional_es_tick_momentum]
+    outputs: [cluster_delta_exposure, cluster_gamma_exposure, weighted_delta, weighted_gamma, strike_dispersion, volume_concentration, gamma_concentration, liquidity_quality, normalized_gamma_transition_ratios, multi_horizon_transition_alignment, multi_horizon_disagreement, transition_acceleration]
+    api_routes: [/api/flow_clusters, /api/dynamic-state]
+    decision_authority: none
+    behavioral_authority: none
+    execution_authority: none
+    automatic_calibration_activation: false
+    production_effect: NONE
+    guardrails: [provider_greeks_only_no_synthetic_greeks, missing_greeks_remain_unavailable, normalized_transition_uses_prior_observed_structure, stale_gamma_snapshots_rejected, transaction_count_horizons_not_relabelled_as_clock_time, no_positive_conviction_authority, no_execution_authority]
+
+
+  morning_forecast_evening_validation_integrity_closure:
+    description: "Forward-only official forecast identity and structured evening validation integrity."
+    status: ACTIVE
+    version: "69.10.3"
+    guardrails:
+      - target_session_date_is_canonical_forecast_identity
+      - post_open_briefs_never_become_official
+      - after_close_briefs_never_become_official
+      - markdown_is_not_regime_grading_authority
+      - expected_move_compared_to_equivalent_realized_displacement
+      - legacy_binary_score_retained_diagnostic_only
+      - no_historical_rewrite
+      - no_automatic_historical_rescore
+      - no_trade_decision_authority
+      - no_execution_authority
+  scanner_completion_truth_live_health_state_closure:
+    description: "Cross-process full-scan completion truth separated from heartbeat/background activity, with fail-closed stale health and bounded lock-contention retry."
+    canonical_modules: [engine.scanner_runtime_truth, app, scanner_worker]
+    deployed_modules: [engine.scanner_runtime_truth, app, scanner_worker]
+    status: active_operational_truth
+    version: "69.10.7"
+    inputs: [scanner_process_heartbeat, full_scan_attempts, full_scan_completions, full_scan_failures, scan_lock_contention, last_completed_scan_timestamp]
+    outputs: [scan_completion_runtime, authoritative_process_last_completed_scan, full_scan_stalled_health_state, lock_contention_diagnostics]
+    api_routes: [/health, /api/runtime/health]
+    decision_authority: none
+    behavioral_authority: none
+    execution_authority: none
+    production_effect: OPERATIONS_ONLY
+    guardrails: [heartbeat_does_not_equal_full_scan_completion, background_learning_does_not_mask_stale_full_scan, stale_threshold_unchanged, process_completion_timestamp_used_only_when_heartbeat_fresh, lock_never_bypassed, bounded_retry_only_after_lock_busy, no_trade_decision_authority, no_execution_authority]
+
+
+  canonical_sample_identity_join_integrity_closure:
+    description: "Read-only exact sample-ID intersection audit across feature vectors, identity map, and sample excursions; distinguishes registered-without-excursion from identity divergence."
+    modules: [engine.flow_pl_store, engine.feature_store_writer]
+    status: active_evidence_integrity
+    version: 69.10.18
+    production_effect: EVIDENCE_INTEGRITY_ONLY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      exact_sample_id_only: true
+      reconstructs_identity: false
+      fuzzy_matching: false
+      writes_evidence: false
+      historical_backfill: false
+
+
+  canonical_feature_sample_pl_excursion_linkage_closure:
+    description: "Durable exact-sample lifecycle from registered canonical feature identity through genuine observed P/L to sample excursion insert/update."
+    modules: [engine.flow_pl_store, engine.flow_pl_pipeline, engine.feature_store_writer]
+    status: active_evidence_integrity
+    version: 69.10.19
+    production_effect: EVIDENCE_INTEGRITY_ONLY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      exact_registered_sample_only: true
+      reconstructs_identity: false
+      reconstructs_pl: false
+      synthetic_excursion: false
+      fuzzy_matching: false
+      historical_backfill: false
+      lifecycle_writes_evidence: false
+
+  canonical_excursion_write_settlement_read_closure:
+    version: 69.10.20
+    state: ACTIVE_OBSERVABILITY
+    identity_basis: CANONICAL_FEATURE_SAMPLE_ID
+    write_table: flow_sample_excursions
+    settlement_reader: get_sample_excursions
+    immediate_exact_readback_required: true
+    reconstructs_identity: false
+    writes_evidence: false
+    changes_trade_decisions: false
+    execution_authority: false
+
+  canonical_settlement_cohort_identity_reconciliation:
+    version: 69.10.21
+    state: ACTIVE_OBSERVABILITY
+    identity_basis: CANONICAL_FEATURE_SAMPLE_ID
+    description: "Exact read-only reconciliation of settlement-requested feature sample IDs against persisted canonical excursion IDs by session."
+    production_effect: OBSERVABILITY_ONLY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      exact_sample_id_only: true
+      reconstructs_identity: false
+      fuzzy_matching: false
+      writes_evidence: false
+      historical_backfill: false
+      synthetic_excursion: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+
+  canonical_feature_sample_excursion_ownership_closure:
+    version: 69.10.22
+    state: ACTIVE_EVIDENCE_INTEGRITY
+    identity_basis: CANONICAL_FEATURE_SAMPLE_ID
+    description: "Require canonical excursion writes to be owned by the exact registered feature sample tuple and classify pending unlabelled samples by genuine outcome-evidence state."
+    production_effect: EVIDENCE_INTEGRITY_AND_OBSERVABILITY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      exact_registered_owner_required: true
+      pending_does_not_imply_failure: true
+      reconstructs_identity: false
+      fuzzy_matching: false
+      synthetic_pl: false
+      synthetic_excursion: false
+      historical_backfill: false
+      writes_evidence_from_audit: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+
+  canonical_feature_to_pl_observation_ownership_closure:
+    version: 69.10.23
+    state: ACTIVE_OBSERVABILITY
+    identity_basis: EXACT_PERSISTED_FEATURE_IDENTITY_TUPLE
+    description: "Durable exact provenance for whether each genuine cluster P/L observation resolves an existing persisted feature owner before canonical excursion capture."
+    production_effect: OBSERVABILITY_ONLY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      exact_tuple_only: true
+      reconstructs_identity: false
+      fuzzy_matching: false
+      synthetic_pl: false
+      synthetic_excursion: false
+      historical_backfill: false
+      writes_evidence: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+
+  persisted_feature_origin_identity_propagation_closure:
+    version: 69.10.24
+    state: ACTIVE_EVIDENCE_INTEGRITY
+    identity_basis: CANONICAL_FEATURE_SAMPLE_ID
+    description: "Propagate immutable persisted feature origin identity through rebuilt P/L observations and validate the exact registered owner before canonical excursion writes."
+    production_effect: EVIDENCE_IDENTITY_CONTINUITY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      immutable_origin_provenance: true
+      exact_registered_owner_required: true
+      genuine_pl_required: true
+      fuzzy_matching: false
+      reconstructs_identity: false
+      latest_owner_substitution: false
+      synthetic_pl: false
+      synthetic_excursion: false
+      historical_backfill: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+
+  origin_provenance_transport_coverage_closure:
+    version: 69.10.25
+    state: ACTIVE_EVIDENCE_INTEGRITY
+    identity_basis: DIRECT_CONTINUING_EVENT_ANCESTRY_ONLY
+    description: "Preserve immutable feature origin ownership across rebuilt clusters when direct bound ancestor events remain present, while classifying every unresolved transport case and failing closed on conflicting bound origins."
+    production_effect: EVIDENCE_IDENTITY_CONTINUITY
+    decision_authority: none
+    execution_authority: none
+    guardrails:
+      full_exact_event_binding_authorized: true
+      partial_consistent_event_ancestry_authorized: true
+      conflicting_bound_origins_fail_closed: true
+      exact_registered_owner_required: true
+      genuine_pl_required: true
+      market_attribute_matching: false
+      timestamp_proximity_matching: false
+      fuzzy_matching: false
+      reconstructs_identity: false
+      latest_owner_substitution: false
+      synthetic_pl: false
+      synthetic_excursion: false
+      historical_backfill: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+  expected_range_reversal_timing_intelligence:
+    version: 69.10.26
+    state: ACTIVE_ADVISORY
+    description: "Treat the canonical Expected Session Range as a reversal search zone, add 10/20/30 percent extension bands, classify return-through-envelope rejection with existing flow/structure evidence, and expose genuine price-sample dwell timing plus option-horizon alignment."
+    canonical_modules: [engine.range_intelligence, engine.range_reversal_intelligence, engine.range_routes, templates.apex_os]
+    production_effect: ADVISORY_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [extension_bands, extension_state, reversal_evidence_score, edge_rejection_proxy, time_at_extreme, contract_horizon_advisory]
+    guardrails:
+      canonical_range_remains_source_of_truth: true
+      range_boundary_is_not_entry_signal: true
+      liquidity_sweep_is_proxy_not_claimed_fact: true
+      genuine_price_samples_only: true
+      price_sample_gap_cap_seconds: 300
+      no_synthetic_structure_confirmation: true
+      contract_horizon_is_advisory_only: true
+      changes_trade_decisions: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+
+  canonical_forecast_decision_time_provenance:
+    canonical_module: engine.evening_recap
+    deployed_modules: [engine.evening_recap, engine.evening_archive_schema, app]
+    status: canonical_identity_enforced
+    version: "69.10.28"
+    inputs: [first_eligible_preopen_morning_forecast, structured_forecast_components, decision_time_generated_at]
+    outputs: [canonical_forecast_id, immutable_snapshot_hash, canonical_component_snapshot, exact_evening_grading_identity]
+    decision_authority: none
+    execution_authority: none
+    production_effect: EVIDENCE_INTEGRITY_ONLY
+    guardrails: [first_eligible_forecast_only, post_open_promotion_blocked, immutable_official_snapshot, exact_forecast_id, canonical_component_hash, legacy_rows_unverified, no_legacy_auto_promotion, no_nearest_time_matching, no_free_text_reconstruction, no_evening_recomputation, no_cache_fallback, fail_closed_on_integrity_mismatch, no_trade_calls, no_direction_change, no_position_sizing_change, no_execution_authority]
+
+
+  unified_structural_map_reversal_path_orchestration:
+    version: 69.10.29
+    state: ACTIVE_ADVISORY
+    description: "Orchestrate existing APEX range, regime-level, reversal-timing, magnet, and path evidence into one structural map without inventing levels or probabilities."
+    canonical_modules: [engine.range_intelligence, engine.range_reversal_intelligence, engine.structural_map_orchestration, engine.range_routes]
+    production_effect: ADVISORY_ORCHESTRATION_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [regime_pivot, upper_reaction_zone, lower_reaction_zone, destination_magnets, session_path_scenarios, reversal_path]
+    guardrails:
+      uses_existing_levels_only: true
+      regime_pivot_must_be_existing_level: true
+      expected_range_boundary_is_not_entry_signal: true
+      extension_zones_are_search_zones: true
+      creates_new_probabilities: false
+      preserves_ltpe_evidence_only_policy: true
+      changes_trade_decisions: false
+      changes_execution_authority: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+
+  canonical_abstention_causality_opportunity_recovery_intelligence:
+    version: 69.10.30
+    state: ACTIVE_ADVISORY
+    description: "Collapse mirrored abstention evidence into canonical causal families and analytically cluster repeated missed-opportunity observations without changing policy."
+    canonical_modules: [engine.decision_outcome_attribution, engine.abstention_causality, engine.abstention_causality_routes]
+    production_effect: OBSERVATIONAL_ANALYTICS_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [canonical_abstention_families, explicit_blocker_separation, contributor_effectiveness, missed_opportunity_clusters]
+    api_routes: [/api/effectiveness/abstention-causality, /api/effectiveness/abstention-causality/decisions, /api/effectiveness/opportunity-clusters]
+    guardrails:
+      frozen_decision_time_evidence_only: true
+      explicit_blockers_not_inferred: true
+      contributors_not_claimed_as_causal: true
+      opportunity_clustering_analytical_only: true
+      changes_trade_decisions: false
+      changes_thresholds: false
+      changes_learning_eligibility: false
+      feeds_calibration_automatically: false
+      automatic_promotion: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+
+  counterfactual_cluster_discrimination_intelligence:
+    version: 69.10.31
+    state: ACTIVE_ADVISORY
+    description: "Compare missed-opportunity and protective-abstention clusters with identical analytical deduplication using decision-time features only."
+    canonical_modules: [engine.abstention_causality, engine.counterfactual_cluster_discrimination, engine.counterfactual_cluster_discrimination_routes]
+    production_effect: OBSERVATIONAL_ANALYTICS_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [protective_clusters, missed_clusters, base_rate_adjusted_discrimination, excursion_semantics_validation]
+    api_routes: [/api/effectiveness/counterfactual-cluster-discrimination, /api/effectiveness/counterfactual-clusters]
+    guardrails:
+      decision_time_features_only_for_discrimination: true
+      outcome_excursions_excluded_from_discriminators: true
+      cluster_deduplication_analytical_only: true
+      changes_trade_decisions: false
+      changes_thresholds: false
+      changes_learning_eligibility: false
+      feeds_calibration_automatically: false
+      automatic_promotion: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+
+  canonical_excursion_session_phase_attribution:
+    version: 69.10.33
+    state: ACTIVE_ADVISORY
+    description: "Immutable entry-anchored excursion projection plus session-phase attribution over counterfactual clusters."
+    canonical_modules: [engine.session_phase_excursion_attribution, engine.session_phase_excursion_attribution_routes]
+    production_effect: OBSERVATIONAL_ANALYTICS_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [canonical_excursion_semantics, excursion_provenance_audit, session_phase_attribution]
+    api_routes: [/api/effectiveness/canonical-excursion-session-phase, /api/effectiveness/canonical-excursions]
+    guardrails:
+      historical_evidence_immutable: true
+      excursion_projection_read_only: true
+      excursions_post_outcome_only: true
+      session_phase_attribution_only: true
+      changes_trade_decisions: false
+      changes_thresholds: false
+      changes_learning_eligibility: false
+      feeds_calibration_automatically: false
+      automatic_promotion: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+  open_discovery_counterfactual_discrimination_shadow_eligibility:
+    version: 69.10.33
+    state: ACTIVE_ADVISORY
+    description: "RTH 09:30-10:00 ET missed-vs-protective discrimination using frozen decision-time evidence and chronological session-date holdout."
+    canonical_modules: [engine.open_discovery_shadow_eligibility, engine.open_discovery_shadow_eligibility_routes]
+    production_effect: OBSERVATIONAL_ANALYTICS_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [open_discovery_population, chronological_holdout_discrimination, shadow_eligible_candidates]
+    api_routes: [/api/effectiveness/open-discovery-discrimination, /api/effectiveness/open-discovery-clusters]
+    guardrails:
+      canonical_no_trade_unchanged: true
+      decision_time_features_only: true
+      outcome_excursions_excluded: true
+      chronological_session_date_holdout_required: true
+      structural_fields_not_reconstructed: true
+      changes_trade_decisions: false
+      changes_thresholds: false
+      changes_learning_eligibility: false
+      feeds_calibration_automatically: false
+      automatic_promotion: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+
+  open_discovery_shadow_candidate_forward_validation:
+    version: 69.10.34
+    state: ACTIVE_ADVISORY
+    description: "Prospective RTH OPEN_DISCOVERY persistence=ONE shadow validation with immutable decision-time structural evidence capture."
+    canonical_modules: [engine.open_discovery_forward_validation, engine.open_discovery_forward_validation_routes]
+    production_effect: OBSERVATIONAL_ANALYTICS_ONLY
+    decision_authority: none
+    execution_authority: none
+    outputs: [forward_shadow_population, immutable_structural_evidence, prospective_candidate_validation]
+    api_routes: [/api/effectiveness/open-discovery-forward-validation, /api/effectiveness/open-discovery-forward-observations]
+    guardrails:
+      prospective_capture_only: true
+      historical_structural_reconstruction: false
+      canonical_no_trade_unchanged: true
+      outcome_not_used_at_capture: true
+      changes_trade_decisions: false
+      changes_thresholds: false
+      changes_learning_eligibility: false
+      feeds_calibration_automatically: false
+      automatic_promotion: false
+      automatic_execution: false
+      automatic_order_submission: false
+
+
+  canonical_settlement_cohort_identity_alignment:
+    version: 69.10.35
+    state: ACTIVE_FAIL_CLOSED
+    description: "Exact canonical feature-sample settlement identity alignment and pre-write provenance partition."
+    canonical_modules: [engine.feature_store_writer, engine.flow_pl_store]
+    production_effect: SETTLEMENT_IDENTITY_GUARDRAIL_AND_OBSERVABILITY
+    decision_authority: none
+    execution_authority: none
+    outputs: [exact_identity_partition, identity_fork_stage, prewrite_settlement_provenance]
+    guardrails:
+      exact_feature_sample_id_only: true
+      exact_excursion_owner_required: true
+      legacy_singleton_recovery: false
+      fuzzy_matching: false
+      nearest_time_matching: false
+      reconstructed_identity: false
+      historical_backfill: false
+      synthetic_mfe_pl: false
+      cross_sample_excursion_borrowing: false
+      changes_learning_eligibility: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+
+  canonical_feature_lifecycle_excursion_ownership_convergence:
+    version: 69.10.36
+    state: ACTIVE_FAIL_CLOSED
+    description: "Canonical feature lifecycle and excursion ownership converge before settlement selection."
+    canonical_modules: [engine.feature_store_writer, engine.flow_pl_pipeline, engine.flow_pl_store]
+    production_effect: OBSERVATIONAL_EVIDENCE_OWNERSHIP_CONVERGENCE
+    decision_authority: none
+    execution_authority: none
+    outputs: [durable_origin_event_facts, exact_owner_reobservation, lifecycle_excursion_convergence_health]
+    guardrails:
+      exact_feature_sample_id_only: true
+      origin_facts_do_not_select_owner: true
+      fuzzy_matching: false
+      nearest_time_matching: false
+      reconstructed_identity: false
+      historical_backfill: false
+      synthetic_excursion: false
+      synthetic_pl: false
+      cross_sample_excursion_borrowing: false
+      changes_learning_eligibility: false
+      changes_trade_decisions: false
+      changes_execution_authority: false
+
+  forecast_diagnostics_production_promotion_persistence_closure:
+    version: 69.10.37
+    state: ACTIVE_OBSERVATIONAL
+    canonical_modules: [engine.morning_brief, engine.forecast_provenance_diagnostics, engine.evening_recap]
+    production_effect: IMMUTABLE_PRE_OUTCOME_DIAGNOSTIC_CAPTURE_AND_READBACK
+    decision_authority: none
+    execution_authority: none
+    outputs: [forecast_provenance_diagnostics, diagnostic_persistence_status]
+    guardrails:
+      existing_official_forecast_immutable: true
+      historical_diagnostic_backfill: false
+      no_forecast_or_grading_changes: true
+      no_execution_authority: true
+
+  paper_execution_lifecycle_validation_69_10_47:
+    description: "Offline SPX options lifecycle simulation with strict identity, fill quantity, and fail-closed loss checks."
+    canonical_modules: [engine.execution.paper_lifecycle_validation]
+    status: observational_simulation_only
+    version: "69.10.47"
+    decision_authority: none
+    execution_authority: none
+    production_effect: NO_ORDER_DISPATCH
+    guardrails: [no_broker_fill_promotion, no_verified_pnl_promotion, no_live_order_routing]

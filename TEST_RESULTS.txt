@@ -1,0 +1,65 @@
+APEX 69.10.50 CI regression repair review candidate
+Actual local pytest results; no test exclusions added.
+
+Exact released overlay:
+157 failed, 3484 passed, 1 skipped, 34065 warnings, 27 subtests passed in 135.03s (0:02:15)
+
+Interim full suite:
+73 failed, 3573 passed, 1 skipped, 34065 warnings, 27 subtests passed in 131.72s (0:02:11)
+
+Focused runs:
+apex_focus_one.log: 29 passed, 1 warning in 4.54s
+apex_focus_three.log: 227 passed, 1 warning in 8.05s
+apex_focus_four.log: 35 passed, 1 warning in 0.65s
+apex_webhook_focus.log: 70 passed, 1 warning in 28.79s
+apex_session_focus.log: 9 passed, 1 warning, 15 subtests passed in 0.58s
+
+Final exact review candidate:
+43 failed, 3602 passed, 1 skipped, 34065 warnings, 30 subtests passed in 137.44s (0:02:17)
+
+Remaining failing node IDs:
+FAILED tests/test_apex_65_7_integrity.py::test_canonical_boundary_blocks_duplicate_submit
+FAILED tests/test_apex_65_7_integrity.py::test_6576_complex_order_uses_canonical_boundary
+FAILED tests/test_apex_66_4_0_execution_governance.py::test_open_risk_allowed_when_actionable_active
+FAILED tests/test_apex_66_4_0_execution_governance.py::test_governance_disabled_allows_open
+FAILED tests/test_audit_steps_5_7.py::test_proof_timeout_partial_fill_rejected_stop_then_flatten
+FAILED tests/test_audit_steps_5_7.py::test_lost_reply_is_found_at_the_broker_and_protected[timeout]
+FAILED tests/test_audit_steps_5_7.py::test_lost_reply_is_found_at_the_broker_and_protected[500]
+FAILED tests/test_audit_steps_5_7.py::test_lost_reply_is_found_at_the_broker_and_protected[no_id]
+FAILED tests/test_audit_steps_5_7.py::test_order_that_never_arrived_unblocks_only_after_repeated_clean_reads
+FAILED tests/test_audit_steps_5_7.py::test_unknown_order_survives_restart_and_still_blocks
+FAILED tests/test_audit_steps_5_7.py::test_crash_between_ledger_write_and_reply_is_treated_as_unknown
+FAILED tests/test_audit_steps_5_7.py::test_two_matching_orders_stay_blocked_until_user_settles
+FAILED tests/test_audit_steps_5_7.py::test_stop_is_sent_as_soon_as_the_entry_fills
+FAILED tests/test_audit_steps_5_7.py::test_partial_fills_are_covered_as_they_arrive
+FAILED tests/test_audit_steps_5_7.py::test_refused_stop_alerts_once_and_closing_order_can_be_confirmed[reject_stop_preview]
+FAILED tests/test_audit_steps_5_7.py::test_refused_stop_alerts_once_and_closing_order_can_be_confirmed[reject_stops]
+FAILED tests/test_audit_steps_5_7.py::test_unanswered_stop_is_not_sent_twice
+FAILED tests/test_audit_steps_5_7.py::test_stop_survives_position_report_lag
+FAILED tests/test_audit_steps_5_7.py::test_filled_stop_closes_the_trade - Ind...
+FAILED tests/test_audit_steps_5_7.py::test_orphan_stop_is_cancelled_when_position_closed_outside_apex
+FAILED tests/test_audit_steps_5_7.py::test_stop_cancelled_by_user_alerts_and_is_not_forced_back
+FAILED tests/test_audit_steps_5_7.py::test_exit_releases_stop_and_trim_keeps_the_rest_covered
+FAILED tests/test_audit_steps_5_7.py::test_unfilled_exit_is_withdrawn_and_stop_restored
+FAILED tests/test_audit_steps_5_7.py::test_move_stop_and_restore_when_refused
+FAILED tests/test_audit_steps_5_7.py::test_unfilled_entry_is_withdrawn_at_cutoff_and_on_kill_switch
+FAILED tests/test_audit_steps_5_7.py::test_second_trade_in_the_same_contract_is_refused_but_another_is_fine
+FAILED tests/test_audit_steps_5_7.py::test_late_arrival_is_adopted_and_protected
+FAILED tests/test_audit_steps_5_7.py::test_flatten_never_reports_flat_early_and_worker_finishes_it
+FAILED tests/test_audit_steps_5_7.py::test_kill_switch_survives_restarts_blocks_entry_allows_exit
+FAILED tests/test_audit_steps_5_7.py::test_daily_loss_counts_manual_trades_and_blocks_only_entries[3.0-False]
+FAILED tests/test_audit_steps_5_7.py::test_daily_loss_counts_manual_trades_and_blocks_only_entries[0.05-False]
+FAILED tests/test_audit_steps_5_7.py::test_daily_loss_counts_manual_trades_and_blocks_only_entries[3.05-True]
+FAILED tests/test_audit_steps_5_7.py::test_trade_count_blocks_the_fourth - as...
+FAILED tests/test_audit_steps_5_7.py::test_unreadable_orders_or_unknown_cost_block_entry
+FAILED tests/test_audit_steps_5_7.py::test_unwritable_safety_file_blocks_entry_but_not_kill_or_exit_path
+FAILED tests/test_audit_steps_5_7.py::test_stale_decision_blocks_entry - KeyE...
+FAILED tests/test_audit_steps_5_7.py::test_order_changed_after_preview_is_refused[change0]
+FAILED tests/test_audit_steps_5_7.py::test_order_changed_after_preview_is_refused[change1]
+FAILED tests/test_audit_steps_5_7.py::test_order_changed_after_preview_is_refused[change2]
+FAILED tests/test_audit_steps_5_7.py::test_order_changed_after_preview_is_refused[change3]
+FAILED tests/test_audit_steps_5_7.py::test_valid_vertical_previews_with_server_computed_loss_and_places
+FAILED tests/test_audit_steps_5_7.py::test_unsafe_strategies_are_refused_before_the_broker[body4-exceeds max $2,000]
+FAILED tests/test_audit_steps_5_7.py::test_phase10_exit_through_the_real_app
+
+Final disposition: DO NOT MERGE/DEPLOY. No exclusions added.
