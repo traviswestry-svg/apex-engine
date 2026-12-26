@@ -7531,6 +7531,7 @@ def api_auction_intelligence():
         price    = _sf((vp_cur.get("levels") or {}).get("poc")) or _sf(flow_snap.get("stock_price"))
         intel    = build_auction_intelligence(
             current_profile=vp_cur, prior_profile=vp_pri, earlier_poc=None,
+            latest_profile=volume_bundle.get("latest_profile"),
             current_price=price or 0.0,
             flow_bias=flow_snap.get("bias", "MIXED"),
             flow_momentum="STABLE", sweep_count=0,
@@ -8605,6 +8606,7 @@ def api_institutional_os():
                     auction_intel = build_auction_intelligence(
                         current_profile  = _vp_cur,
                         prior_profile    = _vp_pri,
+                        latest_profile   = volume_bundle.get("latest_profile"),
                         earlier_poc      = _earlier_poc,
                         current_price    = _cur_price or 0.0,
                         flow_bias        = _fl_obj.get("bias", "MIXED"),
@@ -11993,30 +11995,59 @@ def _bars_from_lightweight_payload(payload: Dict[str, Any]) -> List[Dict[str, An
     return out
 
 
-def _scaled_proxy_bars(proxy_payload: Dict[str, Any], anchor_payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[float]]:
-    """Scale SPY/SPX proxy bars into the anchor price scale when the anchor lacks volume.
+def _regular_session(bars: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Group bars by ET date, keeping only regular trading hours.
 
-    SPX index candles often have volume=0. For a tradable SPX 0DTE workflow, a
-    SPY volume proxy is more informative than pretending zero-volume SPX bars
-    have true profile data. This returns SPY OHLC scaled by current SPX/SPY ratio
-    while preserving SPY volume, and the caller clearly flags it as a proxy.
+    SPY prints from midnight to 20:00 ET. Counting those bars as part of the
+    session put its midpoint before the open for most of the day.
     """
-    proxy_close = safe_float(proxy_payload.get("currentClose"), 0.0)
-    anchor_close = safe_float(anchor_payload.get("currentClose"), 0.0)
-    if proxy_close <= 0 or anchor_close <= 0:
-        return [], None
-    ratio = anchor_close / proxy_close
+    from engine.canonical_market_calendar import session_schedule
+    windows: Dict[str, Optional[Tuple[str, str]]] = {}
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for bar in bars:
+        ts = safe_float(bar.get("ts"), 0.0)
+        if ts <= 0:
+            continue
+        when = dt.datetime.fromtimestamp(ts / 1000.0, tz=EASTERN)
+        day = when.date().isoformat()
+        if day not in windows:
+            plan = session_schedule(when)
+            if plan["trading_day"]:
+                windows[day] = (plan["open_et"], plan["close_et"])
+            else:  # a year the calendar does not cover yet uses normal hours
+                windows[day] = None if plan["calendar_supported"] else ("09:30", "16:00")
+        window = windows[day]
+        if window and window[0] <= when.strftime("%H:%M") < window[1]:
+            out.setdefault(day, []).append(bar)
+    return out
+
+
+def _scaled_proxy_bars(proxy_bars: List[Dict[str, Any]], anchor_bars: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[float]]:
+    """Put SPY bars on the SPX price scale, keeping SPY volume.
+
+    Each SPY bar uses the SPX bar from the same minutes. Using each symbol's last
+    price instead mixed different times, because SPY trades when SPX does not.
+    Returns (bars, latest ratio); SPY bars without an SPX partner are dropped.
+    """
+    closes = {int(b["ts"]): safe_float(b.get("close"), 0.0) for b in anchor_bars}
+    ratio: Optional[float] = None
     bars = []
-    for b in _bars_from_lightweight_payload(proxy_payload):
+    for b in proxy_bars:
+        proxy_close, anchor_close = safe_float(b.get("close"), 0.0), closes.get(int(b["ts"]), 0.0)
+        if proxy_close <= 0 or anchor_close <= 0:
+            continue
+        ratio = anchor_close / proxy_close
         bars.append({
-            "open": safe_float(b.get("open"), 0.0) * ratio,
-            "high": safe_float(b.get("high"), 0.0) * ratio,
-            "low": safe_float(b.get("low"), 0.0) * ratio,
-            "close": safe_float(b.get("close"), 0.0) * ratio,
+            **{side: safe_float(b.get(side), 0.0) * ratio for side in ("open", "high", "low", "close")},
             "volume": b.get("volume", 0.0),
             "ts": b.get("ts"),
         })
     return bars, ratio
+
+
+# POC migration compares the two halves of today's regular session. Each half
+# needs this much trading before a direction means anything.
+POC_MIGRATION_HALF_MINUTES = 30
 
 
 def _volume_profile_bundle(ticker: str = "SPX", days: int = 1, multiplier: int = 5) -> Dict[str, Any]:
@@ -12025,38 +12056,44 @@ def _volume_profile_bundle(ticker: str = "SPX", days: int = 1, multiplier: int =
     For SPX, prefer SPX price scale. If SPX has no real volume, use SPY volume
     scaled into SPX price coordinates and label it honestly.
 
-    Early-session fallback: if fewer than MIN_PROFILE_BARS intraday bars exist
-    (market just opened), extend the window to include prior-day bars so the
-    auction intelligence has reference levels to work with.
+    Only regular-hours bars are used (futures keep their full session for the
+    levels). Early-session fallback: with less than an hour of bars, the levels
+    also include the prior session; POC migration waits for today's own data.
     """
     MIN_PROFILE_BARS = 12   # require at least 12 bars (~1 hour at 5m) for a useful profile
     symbol = (ticker or "SPX").upper()
     anchor_symbol = "SPX" if symbol in {"SPX", "SPXW", "I:SPX", "$SPX"} else symbol
-    anchor_payload = _chart_payload_for_lightweight(anchor_symbol, days, multiplier)
-    anchor_bars = _bars_from_lightweight_payload(anchor_payload)
-    anchor_volume = sum(safe_float(b.get("volume"), 0.0) for b in anchor_bars)
+    quality_flags: List[str] = []
+
+    # One extra day covers the early-session fallback without a second request.
+    anchor_payload = _chart_payload_for_lightweight(anchor_symbol, days + 1, multiplier)
+    if anchor_symbol == "SPX" and anchor_payload.get("polygonTicker") not in (None, "I:SPX"):
+        # The chart falls back to SPY, whose prices are a tenth of SPX's.
+        anchor_payload = {}
+        quality_flags.append("SPX_INDEX_BARS_UNAVAILABLE")
+    all_bars = _bars_from_lightweight_payload(anchor_payload)
+    sessions = _regular_session(all_bars)
+    dates = sorted(sessions)[-days:]
+    if days == 1 and dates and len(sessions[dates[-1]]) < MIN_PROFILE_BARS and len(sessions) > 1:
+        dates = sorted(sessions)[-2:]
+        quality_flags.append("EXTENDED_TO_PRIOR_DAY_EARLY_SESSION")
+    anchor_bars = [b for day in dates for b in sessions[day]]
+    session_bars = sessions[dates[-1]] if dates else []
+    profile_bars = all_bars if anchor_payload.get("isFutures") else anchor_bars
     source = anchor_symbol
     source_note = "anchor_bars"
     proxy_ratio = None
-    profile_bars = anchor_bars
-    quality_flags: List[str] = []
 
-    # Early-session: not enough intraday bars yet — fetch prior day too
-    if len(anchor_bars) < MIN_PROFILE_BARS and days == 1:
-        extended_payload = _chart_payload_for_lightweight(anchor_symbol, 2, multiplier)
-        extended_bars    = _bars_from_lightweight_payload(extended_payload)
-        if len(extended_bars) > len(anchor_bars):
-            anchor_bars   = extended_bars
-            anchor_volume = sum(safe_float(b.get("volume"), 0.0) for b in anchor_bars)
-            profile_bars  = anchor_bars
-            quality_flags.append("EXTENDED_TO_PRIOR_DAY_EARLY_SESSION")
-
-    if anchor_symbol == "SPX" and anchor_volume <= 0:
-        spy_payload = _chart_payload_for_lightweight("SPY", days, multiplier)
-        scaled, ratio = _scaled_proxy_bars(spy_payload, anchor_payload)
+    if anchor_symbol == "SPX" and anchor_bars and sum(safe_float(b.get("volume"), 0.0) for b in anchor_bars) <= 0:
+        # SPY's extra calendar days (overnight and pre-market prints) can sit
+        # after the SPX sessions, so fetch a few more and match by time.
+        spy_payload = _chart_payload_for_lightweight("SPY", days + 6, multiplier)
+        scaled, ratio = _scaled_proxy_bars(_bars_from_lightweight_payload(spy_payload), anchor_bars)
         spy_vol = sum(safe_float(b.get("volume"), 0.0) for b in scaled)
         if scaled and spy_vol > 0:
             profile_bars = scaled
+            session_start = safe_float(session_bars[0].get("ts"))
+            session_bars = [b for b in scaled if safe_float(b.get("ts")) >= session_start]
             source = "SPY_VOLUME_PROXY_SCALED_TO_SPX"
             source_note = "SPX index volume unavailable; SPY volume scaled to SPX price coordinates."
             proxy_ratio = ratio
@@ -12072,18 +12109,25 @@ def _volume_profile_bundle(ticker: str = "SPX", days: int = 1, multiplier: int =
     current_profile["source_note"] = source_note
     current_profile["proxy_ratio"] = round(proxy_ratio, 6) if proxy_ratio else None
 
-    # Prior segment profile for POC migration: compare the latest half of bars to the first half.
-    mid = max(1, len(profile_bars) // 2)
-    prior_profile = build_volume_profile(profile_bars[:mid], ticker=anchor_symbol, profile_range="prior_segment") if build_volume_profile and len(profile_bars) >= 6 else {}
-    latest_profile = build_volume_profile(profile_bars[mid:], ticker=anchor_symbol, profile_range="latest_segment") if build_volume_profile and len(profile_bars[mid:]) >= 3 else current_profile
+    # Segment profiles for POC migration: first and second half of the latest
+    # regular session, or neither while there is too little of it.
+    prior_profile: Dict[str, Any] = {}
+    latest_profile: Dict[str, Any] = {}
+    mid = len(session_bars) // 2
+    if build_volume_profile and mid >= max(2, math.ceil(POC_MIGRATION_HALF_MINUTES / multiplier)):
+        prior_profile = build_volume_profile(session_bars[:mid], ticker=anchor_symbol, profile_range="prior_segment")
+        latest_profile = build_volume_profile(session_bars[mid:], ticker=anchor_symbol, profile_range="latest_segment")
+    migration_status = "READY" if latest_profile else "NOT_ENOUGH_REGULAR_SESSION_DATA"
 
     current_price = anchor_payload.get("currentClose")
     auction = build_auction_state(
         current_price=current_price,
-        current_profile=latest_profile or current_profile,
+        current_profile=current_profile,
+        latest_profile=latest_profile,
         prior_profile=prior_profile,
         previous_day_profile=None,
     ) if build_auction_state else {}
+    auction["poc_migration_status"] = migration_status
 
     return {
         "ok": True,
@@ -12093,6 +12137,8 @@ def _volume_profile_bundle(ticker: str = "SPX", days: int = 1, multiplier: int =
         "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "updated_at_et": now_et().strftime("%Y-%m-%d %H:%M:%S ET"),
         "session": session_status(),
+        "session_date": dates[-1] if dates else None,
+        "session_bar_count": len(session_bars),
         "profile": current_profile,
         "latest_profile": latest_profile,
         "prior_profile": prior_profile,
