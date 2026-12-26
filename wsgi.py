@@ -8,8 +8,14 @@ preload/fork semantics prevent an import-time watchdog thread from surviving.
 The web process never runs the scanner loop or HLCE collector itself; it only
 supervises a separate ``scanner_worker.py`` process.
 """
-from engine.application_composition import create_app
+from engine.log_redaction import install_stream_redaction
+
+install_stream_redaction()
+
+from engine.application_composition import create_app  # noqa: E402
 from engine.scanner_process_supervisor import ensure_scanner_process
+
+from engine.execution.order_manager import ensure_worker as _ensure_order_worker  # noqa: E402
 
 app = create_app()
 
@@ -24,6 +30,8 @@ def _ensure_scanner_after_worker_init() -> None:
 
 # Fast path for normal non-preloaded Gunicorn workers.
 _ensure_scanner_after_worker_init()
+# Follows sent orders and keeps stops in place. Idle unless ETRADE_ENABLE_TRADING is true.
+_ensure_order_worker()
 
 # Guaranteed serving-worker path.  If Gunicorn imported WSGI in a master/preload
 # phase, this hook runs after fork on the first request and starts the watchdog
@@ -31,3 +39,4 @@ _ensure_scanner_after_worker_init()
 @app.before_request
 def _apex_6574_scanner_lifecycle_guard():
     _ensure_scanner_after_worker_init()
+    _ensure_order_worker()

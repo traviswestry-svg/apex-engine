@@ -88,17 +88,19 @@ def build_execution_readiness(
     def add(name: str, passed: Optional[bool], detail: str, severity: str = "BLOCK") -> None:
         checks.append({"name": name, "passed": passed, "detail": detail, "severity": severity})
 
+    # Every Phase 9 action holds or reduces a position that already exists, so the
+    # limits below inform the trader but never stand between them and the exit.
     add("Position recognized", held > 0, f"{held} contract(s) currently recorded.")
-    add("Contract limit", held <= max_contracts, f"Held {held}; configured maximum {max_contracts}.")
+    add("Contract limit", held <= max_contracts, f"Held {held}; configured maximum {max_contracts}.", "WARN")
     if entry_premium > 0:
         add("Remaining capital at risk", max_loss_estimate <= max_trade_risk,
-            f"Estimated remaining long-option maximum loss ${max_loss_estimate:,.0f}; limit ${max_trade_risk:,.0f}.")
+            f"Estimated remaining long-option maximum loss ${max_loss_estimate:,.0f}; limit ${max_trade_risk:,.0f}.", "WARN")
     else:
         add("Remaining capital at risk", None, "Option premium is missing; maximum-loss estimate is unavailable.", "WARN")
     add("Daily loss lockout", daily_realized > -max_daily_loss,
-        f"Recorded daily realized P/L ${daily_realized:,.0f}; lockout at -${max_daily_loss:,.0f}.")
+        f"Recorded daily realized P/L ${daily_realized:,.0f}; lockout at -${max_daily_loss:,.0f}.", "WARN")
     add("Daily trade limit", trades_today <= max_daily_trades,
-        f"Recorded trades today {trades_today}; configured maximum {max_daily_trades}.")
+        f"Recorded trades today {trades_today}; configured maximum {max_daily_trades}.", "WARN")
     add("Policy confirmation", bool(policy), "Phase 8 policy is available." if policy else "Phase 8 policy is unavailable.")
     add("Action quantity", close_qty <= held, f"Preview closes {close_qty} and leaves {remaining_qty} contract(s).")
 

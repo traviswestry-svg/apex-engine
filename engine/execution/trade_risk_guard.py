@@ -7,12 +7,14 @@ with allow/deny + human-readable reasons. Fail-closed: anything unexpected denie
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 from engine.options.spxo_contract_lifecycle import execution_blockers
 from engine.canonical_market_calendar import rth_open, session_schedule
+from engine.execution import osi as osi_mod
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -156,6 +158,41 @@ def entry_window_policy_snapshot(*, now: Optional[dt.datetime] = None,
     }
 
 
+def _num(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _quote_problems(bid: Any, ask: Any, age: Any, limits: RiskLimits, name: str = "Quote", *,
+                    leg_action: str = "") -> List[str]:
+    """A quote must be present, dated, fresh and two-sided, and for single orders not too wide.
+
+    Strategy legs skip the width limit (cheap wings are always wide in percent);
+    their net price is checked against the market instead. A wing being bought may
+    have no bid.
+    """
+    b, a, seconds = _num(bid), _num(ask), _num(age)
+    out: List[str] = []
+    if b is None or a is None:
+        out.append(f"{name}: missing bid/ask — no order on an incomplete quote.")
+    elif a <= 0 or b < 0 or (b == 0 and leg_action != "BUY_OPEN"):
+        out.append(f"{name}: bid/ask {b:g}/{a:g} is not a tradable market.")
+    elif a < b:
+        out.append(f"{name}: crossed market, bid {b:g} above ask {a:g}.")
+    elif not leg_action:
+        spread = (a - b) / ((a + b) / 2.0) * 100.0
+        if spread > limits.max_spread_pct:
+            out.append(f"{name}: spread {spread:.1f}% exceeds max {limits.max_spread_pct:.1f}%.")
+    if seconds is None or seconds < 0:
+        out.append(f"{name} has no age, so it is treated as stale.")
+    elif seconds > limits.max_quote_age_seconds:
+        out.append(f"{name} stale ({seconds:.0f}s > {limits.max_quote_age_seconds:.0f}s).")
+    return out
+
+
 # ── Entry validation ──────────────────────────────────────────────────────────
 
 def validate_entry(
@@ -199,15 +236,12 @@ def validate_entry(
         reasons.append("Contract expiration unparseable.")
 
     # quote integrity
-    bid, ask = contract.get("bid"), contract.get("ask")
-    if bid is None or ask is None:
-        reasons.append("Missing bid/ask — no order on an incomplete quote.")
+    reasons.extend(osi_mod.mismatches(contract))
+    ask = contract.get("ask")
+    reasons.extend(_quote_problems(contract.get("bid"), ask, contract.get("quote_age_seconds"), limits))
     spread_pct = contract.get("spread_pct")
     if spread_pct is not None and spread_pct > limits.max_spread_pct:
-        reasons.append(f"Spread {spread_pct:.1f}% exceeds max {limits.max_spread_pct:.1f}%.")
-    q_age = contract.get("quote_age_seconds")
-    if q_age is not None and q_age > limits.max_quote_age_seconds:
-        reasons.append(f"Quote stale ({q_age:.0f}s > {limits.max_quote_age_seconds:.0f}s).")
+        reasons.append(f"Reported spread {spread_pct:.1f}% exceeds max {limits.max_spread_pct:.1f}%.")
 
     # quantity / risk sizing
     if quantity is None or quantity <= 0:
@@ -215,14 +249,19 @@ def validate_entry(
     elif quantity > limits.max_contracts:
         reasons.append(f"Quantity {quantity} exceeds max {limits.max_contracts} contracts.")
 
-    # per-trade dollar risk: (entry - stop) * 100 * qty for long options
+    # Risk is the full premium: a 0DTE option can go to zero through its stop.
+    entry_premium, stop_premium = _num(entry_premium), _num(stop_premium)
     if entry_premium is not None and stop_premium is not None and quantity:
-        per_contract_risk = max(0.0, (entry_premium - stop_premium)) * 100.0
-        trade_risk = per_contract_risk * quantity
+        trade_risk = entry_premium * 100.0 * quantity
+        if entry_premium <= 0 or stop_premium <= 0:
+            reasons.append("Entry and stop premium must be above zero.")
         if stop_premium >= entry_premium:
             reasons.append("Stop must be below entry premium for a long option.")
         if trade_risk > limits.max_risk_per_trade:
-            reasons.append(f"Trade risk ${trade_risk:,.0f} exceeds max ${limits.max_risk_per_trade:,.0f}.")
+            reasons.append(f"Trade risk ${trade_risk:,.0f} (full premium) exceeds max ${limits.max_risk_per_trade:,.0f}.")
+        offer = _num(ask)
+        if offer and entry_premium > offer * 1.05 + 0.10:
+            reasons.append(f"Limit ${entry_premium:.2f} is far above the ask ${offer:.2f}.")
     else:
         reasons.append("Entry and stop premium required to size risk.")
 
@@ -337,6 +376,44 @@ def validate_exit_quantity(exit_qty: int, position_qty: int) -> RiskDecision:
         return RiskDecision.deny(f"Sell-to-close qty {exit_qty} exceeds position {position_qty}.")
     return RiskDecision(allow=True)
 
+def strategy_max_loss(intent: Any) -> tuple:
+    """(worst loss in dollars at expiration, reasons the structure is refused).
+
+    Computed from the legs themselves; a loss figure sent with the order is ignored.
+    """
+    legs = tuple(getattr(intent, "legs", ()) or ())
+    quantity = int(getattr(intent, "quantity", 0) or 0)
+    effect, limit = getattr(intent, "price_effect", ""), _num(getattr(intent, "limit_price", None))
+    reasons: List[str] = []
+    if len(legs) not in (2, 4):
+        return None, ["A strategy must have exactly 2 or 4 legs."]
+    if any(getattr(leg, "action", "") not in ("BUY_OPEN", "SELL_OPEN") for leg in legs):
+        return None, ["Strategy legs must all open positions."]
+    if any(int(getattr(leg, "quantity", 0) or 0) != quantity for leg in legs) or quantity <= 0:
+        return None, ["Every leg must have the same quantity as the strategy."]
+    if len({str(leg.expiration) for leg in legs}) != 1:
+        return None, ["All legs must share one expiration."]
+    if len({(leg.side, float(leg.strike)) for leg in legs}) != len(legs):
+        return None, ["Two legs use the same contract."]
+    if effect not in ("NET_CREDIT", "NET_DEBIT") or limit is None or limit <= 0:
+        return None, ["A positive net credit or net debit limit is required."]
+    signs = [1 if leg.action == "BUY_OPEN" else -1 for leg in legs]
+    for side in ("CALL", "PUT"):
+        if sum(sign for sign, leg in zip(signs, legs) if leg.side == side) < 0:
+            reasons.append(f"Uncovered short {side.lower()}: loss is not limited.")
+    if reasons:
+        return None, reasons
+    def value(spot: float) -> float:
+        return sum(sign * max(0.0, (spot - leg.strike) if leg.side == "CALL" else (leg.strike - spot))
+                   for sign, leg in zip(signs, legs))
+    # Payoff is linear between strikes and, with no uncovered call, not falling above the top one.
+    worst = min(value(spot) for spot in (0.0, *(float(leg.strike) for leg in legs)))
+    loss = -(worst + (limit if effect == "NET_CREDIT" else -limit)) * 100.0 * quantity
+    if loss <= 0:
+        return None, ["Limit price does not fit these strikes; the order would show no risk."]
+    return round(loss, 2), []
+
+
 # ── Complex strategy entry validation ────────────────────────────────────────
 def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
                            limits: Optional[RiskLimits] = None,
@@ -361,22 +438,23 @@ def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
         if not getattr(leg, "osi_key", ""):
             reasons.append("Every strategy leg requires a resolved OSI key.")
             break
-        age = getattr(leg, "quote_age_seconds", None)
-        if age is not None and float(age) > limits.max_quote_age_seconds:
-            reasons.append(f"Strategy contains stale quote ({float(age):.0f}s > {limits.max_quote_age_seconds:.0f}s).")
-            break
-        if getattr(leg, "bid", None) is None or getattr(leg, "ask", None) is None:
-            reasons.append("Every strategy leg requires a complete bid/ask quote.")
-            break
-    max_loss = (economics or {}).get("max_loss")
-    if max_loss is None:
-        reasons.append("Defined maximum loss is required for complex entry.")
-    else:
-        try:
-            if float(max_loss) > limits.max_risk_per_trade:
-                reasons.append(f"Strategy risk ${float(max_loss):,.0f} exceeds max ${limits.max_risk_per_trade:,.0f}.")
-        except Exception:
-            reasons.append("Strategy maximum loss is invalid.")
+        identity = {name: getattr(leg, name, None) for name in ("osi_key", "side", "strike", "expiration")}
+        reasons.extend(osi_mod.mismatches(identity))
+        reasons.extend(execution_blockers(identity))
+        reasons.extend(_quote_problems(getattr(leg, "bid", None), getattr(leg, "ask", None),
+                                       getattr(leg, "quote_age_seconds", None), limits,
+                                       f"{getattr(leg, 'side', 'Leg')} {getattr(leg, 'strike', '')}",
+                                       leg_action=str(getattr(leg, "action", "") or "LEG")))
+    max_loss, structure = strategy_max_loss(intent)
+    reasons.extend(structure)
+    if max_loss is not None and max_loss > limits.max_risk_per_trade:
+        reasons.append(f"Strategy risk ${max_loss:,.0f} exceeds max ${limits.max_risk_per_trade:,.0f}.")
+    if max_loss is not None and all(_num(leg.bid) is not None and _num(leg.ask) for leg in legs):
+        # What the order would cost if every leg traded at its quote.
+        natural = sum(_num(leg.ask) if leg.action == "BUY_OPEN" else -_num(leg.bid) for leg in legs)
+        limit = float(intent.limit_price) * (1 if intent.price_effect == "NET_DEBIT" else -1)
+        if limit > natural + max(0.10, abs(natural) * 0.05):
+            reasons.append("Limit price gives away more than the quoted market asks.")
     if not rth_open(_as_et(now)):
         reasons.append("Exchange calendar denies new SPX strategy entries at this time.")
     if session_state != "MARKET_OPEN":

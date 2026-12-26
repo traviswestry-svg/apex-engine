@@ -26,6 +26,10 @@ os.environ["RUN_SCANNER_ON_IMPORT"] = "false"
 # scanner spawning when the dedicated scanner imports the legacy application.
 os.environ["APEX_SCANNER_PROCESS"] = "true"
 
+from engine.log_redaction import install_stream_redaction  # noqa: E402
+
+install_stream_redaction()
+
 from engine.operational_runtime import write_scanner_heartbeat  # noqa: E402
 from engine.runtime_memory_attribution import snapshot as _memory_snapshot, append_bounded as _memory_append  # noqa: E402
 from engine.paired_runtime_diagnostics import new_cycle_id as _new_cycle_id, begin_stage as _begin_stage, end_stage as _end_stage  # noqa: E402

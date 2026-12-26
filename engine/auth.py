@@ -53,11 +53,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import os
 import threading
 import time
 from datetime import timedelta
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import quote
 
 from flask import Flask, jsonify, redirect, request, session
 
@@ -71,6 +73,9 @@ EXEMPT_PREFIXES = ("/static/",)
 # Login brute-force guard (in-memory; single-worker deployment).
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 15 * 60
+# Backstop if an attacker can rotate addresses: total failures per window.
+MAX_GLOBAL_FAILED_ATTEMPTS = 50
+_GLOBAL_KEY = "*"
 
 _FAILED: Dict[str, Tuple[int, float]] = {}  # ip -> (count, first_fail_epoch)
 _FAILED_LOCK = threading.Lock()
@@ -117,17 +122,31 @@ def _matches(candidate: str, token: str) -> bool:
 
 
 def _client_ip() -> str:
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (request.remote_addr or "unknown")
+    """Client address for the login lockout.
+
+    Render appends to X-Forwarded-For, so its FIRST entry is whatever the caller
+    sent. Cloudflare, in front of Render, sets CF-Connecting-IP itself. Without
+    it, use the last hop: that can share a lockout, but cannot be chosen.
+    """
+    cf = (request.headers.get("CF-Connecting-IP") or "").strip()
+    if cf:
+        return cf
+    hops = [h.strip() for h in (request.headers.get("X-Forwarded-For") or "").split(",") if h.strip()]
+    return hops[-1] if hops else (request.remote_addr or "unknown")
 
 
 def _lockout_remaining(ip: str) -> int:
+    return max(_window_remaining(ip, MAX_FAILED_ATTEMPTS),
+               _window_remaining(_GLOBAL_KEY, MAX_GLOBAL_FAILED_ATTEMPTS))
+
+
+def _window_remaining(ip: str, limit: int) -> int:
     with _FAILED_LOCK:
         rec = _FAILED.get(ip)
         if not rec:
             return 0
         count, first = rec
-        if count < MAX_FAILED_ATTEMPTS:
+        if count < limit:
             return 0
         elapsed = time.time() - first
         if elapsed >= LOCKOUT_SECONDS:
@@ -137,12 +156,13 @@ def _lockout_remaining(ip: str) -> int:
 
 
 def _record_failure(ip: str) -> None:
+    now = time.time()
     with _FAILED_LOCK:
-        count, first = _FAILED.get(ip, (0, time.time()))
-        # restart the window if the old one aged out
-        if time.time() - first >= LOCKOUT_SECONDS:
-            count, first = 0, time.time()
-        _FAILED[ip] = (count + 1, first)
+        for old in [k for k, (_, first) in _FAILED.items() if now - first >= LOCKOUT_SECONDS]:
+            _FAILED.pop(old, None)
+        for key in (ip, _GLOBAL_KEY):
+            count, first = _FAILED.get(key, (0, now))
+            _FAILED[key] = (count + 1, first)
 
 
 def _clear_failures(ip: str) -> None:
@@ -195,8 +215,10 @@ _LOGIN_PAGE = """<!doctype html>
 
 
 def _render_login(error: str = "", next_path: str = "") -> str:
-    err_html = f'<div class="err">{error}</div>' if error else ""
-    qs = f"?next={next_path}" if next_path else ""
+    err_html = f'<div class="err">{html.escape(error)}</div>' if error else ""
+    # next_path comes from the URL and lands inside an HTML attribute on the page
+    # that collects the access token: allow same-site paths only, then encode.
+    qs = "?next=" + html.escape(quote(_safe_next(next_path), safe="/"), quote=True) if next_path else ""
     return _LOGIN_PAGE.replace("{error}", err_html).replace("{qs}", qs)
 
 
@@ -293,7 +315,7 @@ def install_auth(app: Flask) -> None:
                 return None
 
             if _wants_html():
-                return redirect(f"/login?next={path}")
+                return redirect("/login?next=" + quote(path, safe="/"))
             return jsonify({
                 "ok": False,
                 "error": "unauthorized",

@@ -12,10 +12,11 @@ from threading import RLock
 from typing import Any, Dict, Mapping, Optional
 from uuid import uuid4
 
+from engine.execution import safety_state
+
 VERSION = "PHASE_30"
 _LOCK = RLock()
 _STATE: Dict[str, Any] = {
-    "kill_switch": {"active": False, "scope": "GLOBAL", "reason": "", "changed_at": None},
     "intents": {},
     "previews": {},
     "confirmations": {},
@@ -47,7 +48,7 @@ def _hash(payload: Mapping[str, Any]) -> str:
 def reset_execution_certification_state() -> None:
     """Reset in-memory state for deterministic tests and local restarts."""
     with _LOCK:
-        _STATE["kill_switch"] = {"active": False, "scope": "GLOBAL", "reason": "", "changed_at": None}
+        safety_state.set_kill_switch(False, "RESET")
         _STATE["intents"] = {}
         _STATE["previews"] = {}
         _STATE["confirmations"] = {}
@@ -121,7 +122,7 @@ def validate_order_intent(intent: Mapping[str, Any], context: Optional[Mapping[s
     ctx = dict(context or {})
     allocation = _m(ctx.get("portfolio_allocation"))
     broker = _broker_health(ctx)
-    kill = deepcopy(_STATE["kill_switch"])
+    kill = safety_state.kill_switch()
     required = ["order_intent_id", "trade_id", "symbol", "option_symbol", "side", "quantity", "order_type", "limit_price", "authorization_id"]
     gates = {
         "contract_complete": all(intent.get(k) not in (None, "", 0) for k in required),
@@ -189,7 +190,7 @@ def preview_order(context: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]
 def confirm_preview(preview_id: str, confirmation_text: str = "") -> Dict[str, Any]:
     with _LOCK:
         preview = deepcopy(_STATE["previews"].get(preview_id))
-        kill = deepcopy(_STATE["kill_switch"])
+        kill = safety_state.kill_switch()
     if not preview:
         return {"ok": False, "state": "NOT_FOUND", "error": "Preview not found"}
     if kill.get("active"):
@@ -225,14 +226,13 @@ def reconcile_execution(context: Optional[Mapping[str, Any]] = None) -> Dict[str
     with _LOCK:
         _STATE["reconciliation"] = deepcopy(result)
         if mismatches:
-            _STATE["kill_switch"] = {"active": True, "scope": "GLOBAL", "reason": "RECONCILIATION_FAILURE", "changed_at": _now()}
+            safety_state.set_kill_switch(True, "RECONCILIATION_FAILURE")
     return result
 
 
 def set_kill_switch(active: bool, reason: str = "MANUAL", scope: str = "GLOBAL") -> Dict[str, Any]:
-    with _LOCK:
-        _STATE["kill_switch"] = {"active": bool(active), "scope": str(scope or "GLOBAL").upper(), "reason": str(reason or "MANUAL").upper(), "changed_at": _now()}
-        return deepcopy(_STATE["kill_switch"])
+    """Durable: survives worker recycling, crashes and deploys."""
+    return safety_state.set_kill_switch(active, reason, scope)
 
 
 def build_execution_certification(context: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -242,7 +242,7 @@ def build_execution_certification(context: Optional[Mapping[str, Any]] = None) -
     allocation = _m(ctx.get("portfolio_allocation"))
     command = _m(ctx.get("institutional_command_center") or ctx.get("command_center"))
     with _LOCK:
-        state = deepcopy(_STATE)
+        state = {**deepcopy(_STATE), "kill_switch": safety_state.kill_switch()}
     metrics = state["metrics"]
     preview_rate = metrics["preview_successes"] / metrics["preview_attempts"] * 100.0 if metrics["preview_attempts"] else 0.0
     reconciliation = state["reconciliation"]

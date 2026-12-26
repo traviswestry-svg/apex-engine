@@ -264,6 +264,9 @@
       <div class="cc-big"><span class="pane-label">R:R (→TP1)</span><span class="cc-val" id="ccRR">—</span></div>
       <div class="cc-big"><span class="pane-label">Open P/L</span><span class="cc-val" id="ccPL">—</span></div>
       <button class="primary" id="tccPreview" style="margin-top:8px;width:100%">Preview Entry Order</button>
+      <h2 style="margin-top:12px">Order Safety</h2>
+      <div id="orderSafety"><div class="kv"><span>Loading…</span><span class="v"></span></div></div>
+      <div id="orderSafetyNote" class="note" role="status"></div>
     </div>
   </div>
 
@@ -388,5 +391,6 @@ async function loadRecommended(){
 loadStatus();
 </script>
 <script src="/static/js/trade_command_center.js"></script>
+<script src="/static/js/order_safety.js"></script>
 </body>
 </html>

@@ -322,7 +322,7 @@
       const risk = (L.ENTRY.prem - L.STOP.prem) * 100 * state.qty;
       const reward = (L.TP1.prem - L.ENTRY.prem) * 100 * state.qty;
       const rr = risk > 0 ? (reward / risk) : 0;
-      $("ccRisk").textContent = money(risk);
+      $("ccRisk").textContent = money(L.ENTRY.prem * 100 * state.qty);  // full premium
       $("ccRR").textContent = rr ? rr.toFixed(2) + "R" : "—";
       const pl = (state.filled && state.fillPremium != null && curPrem != null)
         ? (curPrem - state.fillPremium) * 100 * state.qty : 0;
@@ -488,7 +488,7 @@
       return;
     }
     const L = state.lines;
-    const maxRisk = (L.ENTRY.prem - L.STOP.prem) * 100 * state.qty;
+    const maxRisk = L.ENTRY.prem * 100 * state.qty;  // full premium: a stop does not cap a 0DTE loss
     $("tccModalBody").innerHTML =
       `<div class="mrow"><span>Contract</span><b>${state.contractLabel}</b></div>
        <div class="mrow"><span>Side / Qty</span><b>${state.side} × ${state.qty}</b></div>

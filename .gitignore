@@ -2,6 +2,7 @@
 *.db
 *.db-wal
 *.db-shm
+*.db.lock
 *.sqlite
 *.sqlite3
 *.sqlite-wal

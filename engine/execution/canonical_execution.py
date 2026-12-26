@@ -10,11 +10,12 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from engine.execution.broker_interface import BrokerResult, OrderIntent, ChangeIntent
 from engine.execution import trade_risk_guard as guard
 from engine.execution import canonical_governance as gov
+from engine.execution import osi as osi_mod
 
 
 def _mode(adapter: Any) -> str:
@@ -89,13 +90,90 @@ class ManagementPreviewRecord:
     consumed: bool = False
 
 
+def _single_identity(intent: Any) -> tuple:
+    """What the user approved in the preview, independent of key spelling."""
+    raw = str(getattr(intent, "osi_key", ""))
+    limit, stop = getattr(intent, "limit_price", None), getattr(intent, "stop_price", None)
+    return (osi_mod.canonical(raw) or raw, intent.symbol, intent.side, intent.action, int(intent.quantity),
+            intent.order_type, intent.time_in_force, None if limit is None else round(float(limit), 4),
+            None if stop is None else round(float(stop), 4))
+
+
+def _complex_identity(intent: Any) -> tuple:
+    return (intent.symbol, intent.strategy, int(intent.quantity), intent.price_effect,
+            round(float(intent.limit_price), 4), intent.time_in_force, intent.order_type, intent.all_or_none,
+            tuple((leg.action, osi_mod.canonical(leg.osi_key) or leg.osi_key, leg.side, float(leg.strike),
+                   leg.expiration, int(leg.quantity)) for leg in intent.legs))
+
+
+def _record_result(store: Any, client_order_id: str, result: BrokerResult) -> None:
+    order_id = str((result.data or {}).get("order_id") or "")
+    if result.ok and order_id:
+        store.update_order(client_order_id, status="WORKING", order_id=order_id)
+        return
+    status = result.outcome if result.outcome in {"REJECTED", "NOT_SENT"} else "UNKNOWN"
+    store.update_order(client_order_id, status=status, note="; ".join(result.errors))
+
+
 class CanonicalExecutionBoundary:
-    def __init__(self) -> None:
+    """``safety`` returns the order manager that holds the limits and the order ledger.
+
+    The process-wide boundary always has one; without it nothing can be opened.
+    """
+
+    def __init__(self, safety: Optional[Callable[[], Any]] = None) -> None:
+        self._safety = safety
         self._lock = threading.Lock()
         self._previews: Dict[str, PreviewRecord] = {}
         self._complex_previews: Dict[str, ComplexPreviewRecord] = {}
         self._change_previews: Dict[str, ChangePreviewRecord] = {}
         self._management_previews: Dict[str, ManagementPreviewRecord] = {}
+
+    def _open_risk(self, *, adapter: Any, kind: str, intent: Any, legs: List[Dict[str, Any]],
+                   send: Callable[[], BrokerResult], stop_plan: Optional[float] = None) -> BrokerResult:
+        """Last gate, ledger write and broker call for an opening order, as one step."""
+        if self._safety is None:
+            return send()
+
+        def refuse(reasons: List[str]) -> BrokerResult:
+            return BrokerResult(ok=False, mode=_mode(adapter), data={"safety": {"blockers": reasons}},
+                                errors=reasons, outcome="NOT_SENT")
+
+        safety = self._safety()
+        if safety is None:
+            return refuse(["Order safety is not running; refusing to open risk."])
+        sent = False
+        try:
+            with safety.store.exclusive():
+                blockers = safety.entry_blockers(adapter, [leg["osi"] for leg in legs])
+                if blockers:
+                    return refuse(blockers)
+                cid = intent.client_order_id
+                if not cid:
+                    return refuse(["The previewed order has no client order id; preview it again."])
+                first = legs[0] if len(legs) == 1 else {}
+                safety.store.begin_order(
+                    client_order_id=cid, kind=kind, quantity=intent.quantity, legs=legs, stop_plan=stop_plan,
+                    osi=first.get("osi", ""), side=getattr(intent, "side", ""), action=first.get("action", ""),
+                    price_type=getattr(intent, "price_effect", intent.order_type), limit_price=intent.limit_price)
+                sent = True
+                try:
+                    result = send()
+                except Exception as exc:
+                    result = BrokerResult(ok=False, mode=_mode(adapter), outcome="UNKNOWN",
+                                          errors=[f"{type(exc).__name__} while sending"])
+                _record_result(safety.store, cid, result)
+        except Exception as exc:
+            if not sent:
+                return refuse([f"Safety state could not be written ({type(exc).__name__}); nothing was sent."])
+            # The ledger row still says SENDING, which keeps new entries blocked.
+            result = BrokerResult(ok=False, mode=_mode(adapter), outcome="UNKNOWN",
+                                  errors=[f"Result could not be saved ({type(exc).__name__})."])
+        if not result.ok and result.outcome not in {"REJECTED", "NOT_SENT"}:
+            result.outcome = "UNKNOWN"
+            result.errors = ["E*TRADE did not confirm this order, so it may exist. Do not send it again. "
+                             "New entries stay blocked until APEX finds the answer.", *result.errors]
+        return result
 
     def register_preview(self, preview_id: str, *, contract: Dict[str, Any], quantity: int,
                          entry_premium: float, stop_premium: float, session_state: str,
@@ -137,7 +215,7 @@ class CanonicalExecutionBoundary:
             if now_epoch - rec.created_at > _preview_ttl():
                 self._complex_previews.pop(str(preview_id), None)
                 return BrokerResult(ok=False, mode=_mode(adapter), errors=["Strategy preview expired; create a fresh preview before placement."])
-            if getattr(rec.intent, "to_dict", lambda: rec.intent)() != getattr(intent, "to_dict", lambda: intent)():
+            if rec.intent is not intent and _complex_identity(rec.intent) != _complex_identity(intent):
                 return BrokerResult(ok=False, mode=_mode(adapter), errors=["Strategy intent changed after preview; create a fresh preview."])
 
         decision = guard.validate_complex_entry(
@@ -169,7 +247,12 @@ class CanonicalExecutionBoundary:
             if rec is None or rec.consumed:
                 return BrokerResult(ok=False, mode=_mode(adapter), errors=["Strategy preview is no longer executable."])
             rec.consumed = True
-        result = adapter.place_complex_order(preview_id, intent)
+        approved = rec.intent
+        result = self._open_risk(
+            adapter=adapter, kind="STRATEGY", intent=approved,
+            legs=[{"osi": osi_mod.canonical(leg.osi_key), "action": leg.action, "quantity": leg.quantity}
+                  for leg in approved.legs],
+            send=lambda: adapter.place_complex_order(preview_id, approved))
         if not result.ok:
             with self._lock:
                 self._complex_previews.pop(str(preview_id), None)
@@ -187,8 +270,9 @@ class CanonicalExecutionBoundary:
             )
 
     def execute_management_exit(self, *, adapter: Any, preview_id: str, intent: OrderIntent,
-                                held_quantity: int, confirmed: bool) -> BrokerResult:
-        """Canonical boundary for SELL_CLOSE / risk-reducing position management.
+                                held_quantity: int, confirmed: bool,
+                                parent_id: Optional[str] = None) -> BrokerResult:
+        """Canonical boundary for closing orders / risk-reducing position management.
 
         Management exits intentionally do not inherit new-entry time/cooldown rules,
         but they still require a live bound preview, exact intent immutability,
@@ -200,8 +284,8 @@ class CanonicalExecutionBoundary:
             return BrokerResult(ok=False, mode=_mode(adapter), errors=["Explicit human confirmation is required."])
         if not preview_id:
             return BrokerResult(ok=False, mode=_mode(adapter), errors=["Missing preview_id; management order must be previewed before placement."])
-        if str(getattr(intent, "action", "")).upper() != "SELL_CLOSE":
-            return BrokerResult(ok=False, mode=_mode(adapter), errors=["Management boundary only accepts SELL_CLOSE intents."])
+        if str(getattr(intent, "action", "")).upper() not in {"SELL_CLOSE", "BUY_CLOSE"}:
+            return BrokerResult(ok=False, mode=_mode(adapter), errors=["Management boundary only accepts closing intents."])
         now_epoch = time.time()
         with self._lock:
             rec = self._management_previews.get(str(preview_id))
@@ -226,7 +310,30 @@ class CanonicalExecutionBoundary:
             if rec is None or rec.consumed:
                 return BrokerResult(ok=False, mode=_mode(adapter), errors=["Management preview is no longer executable."])
             rec.consumed = True
-        result = adapter.place_order(preview_id, intent)
+        # Journal the exit when possible. A ledger problem must never stop an exit.
+        safety = self._safety() if self._safety else None
+        journaled = False
+        if safety is not None and intent.client_order_id:
+            try:
+                key = osi_mod.canonical(intent.osi_key)
+                safety.store.begin_order(
+                    client_order_id=intent.client_order_id, kind=intent.tag or "EXIT", quantity=intent.quantity,
+                    legs=[{"osi": key, "action": intent.action, "quantity": intent.quantity}], osi=key,
+                    side=intent.side, action=intent.action, price_type=intent.order_type,
+                    limit_price=intent.limit_price, stop_price=intent.stop_price, parent_id=parent_id)
+                journaled = True
+            except Exception as exc:
+                print(f"exit not journaled: {type(exc).__name__}: {exc}", flush=True)
+        try:
+            result = adapter.place_order(preview_id, intent)
+        except Exception as exc:
+            result = BrokerResult(ok=False, mode=_mode(adapter), outcome="UNKNOWN",
+                                  errors=[f"{type(exc).__name__} while sending"])
+        if journaled:
+            try:
+                _record_result(safety.store, intent.client_order_id, result)
+            except Exception as exc:
+                print(f"exit result not journaled: {type(exc).__name__}: {exc}", flush=True)
         if not result.ok:
             with self._lock:
                 self._management_previews.pop(str(preview_id), None)
@@ -297,6 +404,15 @@ class CanonicalExecutionBoundary:
                 self._previews.pop(str(preview_id), None)
                 return BrokerResult(ok=False, mode=getattr(adapter, "mode", "sandbox"),
                                     errors=["Preview expired; create a fresh preview before placement."])
+            approved = rec.intent
+            same_prices = (abs(float(entry_premium or 0) - rec.entry_premium) < 1e-6
+                           and abs(float(stop_premium or 0) - rec.stop_premium) < 1e-6)
+            contract_key = str(contract.get("osi_key") or "")
+            if (_single_identity(approved) != _single_identity(intent) or int(quantity or 0) != rec.quantity
+                    or not same_prices or (contract_key and (osi_mod.canonical(contract_key) or contract_key)
+                                           != (osi_mod.canonical(approved.osi_key) or approved.osi_key))):
+                return BrokerResult(ok=False, mode=getattr(adapter, "mode", "sandbox"),
+                                    errors=["Order changed after preview; create a fresh preview before placement."])
 
         # Re-run the full risk guard at the last irreversible boundary using the
         # current placement payload. Never trust preview-time approval alone.
@@ -335,7 +451,12 @@ class CanonicalExecutionBoundary:
                                     errors=["Preview is no longer executable."])
             # Reserve before broker I/O so concurrent duplicate requests cannot pass.
             rec.consumed = True
-        result = adapter.place_order(preview_id, intent)
+        # Send exactly what was previewed, never the copy that came with this request.
+        result = self._open_risk(
+            adapter=adapter, kind="ENTRY", intent=approved, stop_plan=rec.stop_premium,
+            legs=[{"osi": osi_mod.canonical(approved.osi_key), "action": approved.action,
+                   "quantity": approved.quantity}],
+            send=lambda: adapter.place_order(preview_id, approved))
         if not result.ok:
             # Broker rejection is safe to retry only through a new broker preview.
             with self._lock:
@@ -343,7 +464,12 @@ class CanonicalExecutionBoundary:
         return result
 
 
-_BOUNDARY = CanonicalExecutionBoundary()
+def _order_safety() -> Any:
+    from engine.execution.order_manager import manager
+    return manager()
+
+
+_BOUNDARY = CanonicalExecutionBoundary(safety=_order_safety)
 
 
 def get_execution_boundary() -> CanonicalExecutionBoundary:

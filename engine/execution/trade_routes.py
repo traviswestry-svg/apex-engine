@@ -11,18 +11,20 @@ Every JSON response uses the shared envelope:
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import secrets
 import time
+from dataclasses import replace
 from typing import Any, Callable, Dict, Optional
 
 from flask import request, render_template, jsonify
 
 from engine.brokers.etrade_adapter import ETradeAdapter
 from engine.options.options_data_bus import OptionsDataBus
-from engine.execution.broker_interface import OrderIntent, ChangeIntent, envelope
+from engine.execution.broker_interface import OrderIntent, envelope
 from engine.execution.complex_options import ComplexLeg, ComplexOrderIntent, build_ticket, validate_ticket
-from engine.execution.bracket_manager import get_bracket_manager
+from engine.execution import order_manager, osi, safety_state
 from engine.execution import trade_risk_guard as guard
 from engine.execution.trade_audit import audit, read_audit
 from engine.execution.canonical_execution import get_execution_boundary
@@ -40,7 +42,6 @@ def _server_spx_session() -> str:
 # Module state (single trader, single active plan in V1).
 _ADAPTER: Optional[ETradeAdapter] = None
 _BUS: Optional[OptionsDataBus] = None
-_LAST_ORDER_EPOCH: Dict[str, float] = {}
 
 
 def _adapter() -> ETradeAdapter:
@@ -57,6 +58,50 @@ def _bus() -> OptionsDataBus:
     return _BUS
 
 
+def live_contract(osi_key: Any) -> Optional[Dict[str, Any]]:
+    """This contract's current quote from the server's own chain feed."""
+    wanted = osi.parse(osi_key)
+    if wanted is None:
+        return None
+    rows = _bus().get_chain("SPX", wanted.expiration, wanted.side).get("contracts", [])
+    return next((r for r in rows if osi.canonical(r.get("osi_key")) == wanted.osi), None)
+
+
+def _verified_contract(claimed: Dict[str, Any]) -> tuple:
+    """(server-side contract, errors). Quotes sent by the browser are never used."""
+    errors = osi.mismatches(claimed) if claimed.get("osi_key") else ["A full option contract key is required."]
+    if errors:
+        return None, errors
+    row = live_contract(claimed["osi_key"])
+    if row is None:
+        return None, ["No live server quote for this contract; refusing to size risk without one."]
+    return {**row, "osi_key": osi.canonical(claimed["osi_key"])}, []
+
+
+def _entry_request(body: Dict[str, Any]) -> tuple:
+    """(contract, quantity, entry, stop, errors) for a single-contract entry."""
+    try:
+        quantity = int(body.get("quantity") or 0)
+        entry = osi.round_down(float(body.get("entry_premium")))
+        stop = osi.round_down(float(body.get("stop_premium")))
+    except (TypeError, ValueError, OverflowError):
+        return None, 0, 0.0, 0.0, ["Quantity, entry premium and stop premium must be numbers."]
+    contract, errors = _verified_contract(body.get("contract") or {})
+    return contract, quantity, entry, stop, errors
+
+
+def _last_entry_epoch() -> Optional[float]:
+    return safety_state.store().last_entry_epoch()
+
+
+def _entries_enabled() -> bool:
+    return os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() == "true"
+
+
+def _need_confirmation(body: Dict[str, Any]) -> bool:
+    return body.get("confirmed") is not True and guard.RiskLimits.from_env().require_confirmation
+
+
 def register_trade_routes(
     app,
     *,
@@ -67,11 +112,14 @@ def register_trade_routes(
     expected_path_provider: Optional[Callable[[], Optional[float]]] = None,
     spx_candles_provider: Optional[Callable[[int, int], Any]] = None,
     decision_provider: Optional[Callable[[], Any]] = None,
+    alert: Optional[Callable[[str], Any]] = None,
 ) -> None:
     """Attach all trade routes. Optional hooks let app.py inject its existing
     QuantData / Polygon chain fetchers and SPX spot; failover order is
     QuantData → Polygon/Massive → E*TRADE."""
     bus = _bus()
+    orders = order_manager.configure(adapter=_adapter, boundary=get_execution_boundary,
+                                     quote=live_contract, alert=alert)
 
     def _governance_snapshot() -> Optional[Dict[str, Any]]:
         # APEX 66.4.0 — capture the current canonical decision governance summary
@@ -453,72 +501,70 @@ def register_trade_routes(
     @app.route("/api/trade/spx/preview-entry", methods=["POST"])
     def _preview_entry():
         body = request.get_json(silent=True) or {}
-        contract = body.get("contract") or {}
-        qty = int(body.get("quantity") or 0)
-        entry = body.get("entry_premium")
-        stop = body.get("stop_premium")
+        contract, qty, entry, stop, errors = _entry_request(body)
+        if errors:
+            audit("RISK_REJECTION", {"stage": "preview_entry", "reasons": errors})
+            return jsonify(envelope(False, {"risk": {"allow": False, "reasons": errors}}, errors=errors))
         decision = guard.validate_entry(
             contract=contract, quantity=qty, entry_premium=entry, stop_premium=stop,
             session_state=_server_spx_session(),
-            last_order_epoch=_LAST_ORDER_EPOCH.get("SPX"), now_epoch=time.time(),
+            last_order_epoch=_last_entry_epoch(), now_epoch=time.time(),
         )
-        audit("PREVIEW_REQUEST", {"contract": contract.get("osi_key"), "qty": qty,
+        audit("PREVIEW_REQUEST", {"contract": contract["osi_key"], "qty": qty,
                                   "entry": entry, "stop": stop, "risk": decision.to_dict()})
         if not decision.allow:
             audit("RISK_REJECTION", {"stage": "preview_entry", "reasons": decision.reasons})
             return jsonify(envelope(False, {"risk": decision.to_dict()},
                                     errors=decision.reasons))
-        intent = OrderIntent(symbol="SPX", osi_key=contract.get("osi_key", ""),
-                             side=contract.get("side", "CALL"), action="BUY_OPEN",
-                             quantity=qty, order_type="LIMIT", limit_price=entry, tag="ENTRY")
+        intent = OrderIntent(symbol="SPX", osi_key=contract["osi_key"],
+                             side=contract["side"], action="BUY_OPEN",
+                             quantity=qty, order_type="LIMIT", limit_price=entry, tag="ENTRY",
+                             client_order_id=safety_state.new_client_order_id())
         r = _adapter().preview_order(intent)
         preview_id = (r.data or {}).get("preview_id")
         if r.ok and preview_id:
             get_execution_boundary().register_preview(
-                preview_id, contract=contract, quantity=qty, entry_premium=entry,
+                str(preview_id), contract=contract, quantity=qty, entry_premium=entry,
                 stop_premium=stop, session_state=_server_spx_session(),
                 intent=intent, governance=_governance_snapshot(),
             )
         audit("PREVIEW_RESPONSE", {"ok": r.ok, "preview_id": preview_id})
         data = {"risk": decision.to_dict(), "broker": r.data,
-                "preview_id": preview_id, "intent": intent.to_dict()}
+                "preview_id": preview_id, "intent": intent.to_dict(), "contract": contract}
         return jsonify(envelope(r.ok, data, mode=r.mode, warnings=decision.warnings, errors=r.errors))
 
     @app.route("/api/trade/spx/place-entry", methods=["POST"])
     def _place_entry():
-        if os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() != "true":
+        if not _entries_enabled():
             return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
         body = request.get_json(silent=True) or {}
-        if not body.get("confirmed") and guard.RiskLimits.from_env().require_confirmation:
+        if _need_confirmation(body):
             return jsonify(envelope(False, errors=["Confirmation required (confirmed=true)."]))
-        contract = body.get("contract") or {}
-        qty = int(body.get("quantity") or 0)
-        entry = body.get("entry_premium")
-        preview_id = body.get("preview_id")
-        intent = OrderIntent(symbol="SPX", osi_key=contract.get("osi_key", ""),
-                             side=contract.get("side", "CALL"), action="BUY_OPEN",
+        contract, qty, entry, stop, errors = _entry_request(body)
+        if errors:
+            audit("RISK_REJECTION", {"stage": "place_entry", "reasons": errors})
+            return jsonify(envelope(False, errors=errors))
+        preview_id = str(body.get("preview_id") or "")
+        intent = OrderIntent(symbol="SPX", osi_key=contract["osi_key"],
+                             side=contract["side"], action="BUY_OPEN",
                              quantity=qty, order_type="LIMIT", limit_price=entry, tag="ENTRY")
         r = get_execution_boundary().execute_single_leg(
             adapter=_adapter(), preview_id=preview_id, intent=intent, contract=contract,
-            quantity=qty, entry_premium=entry, stop_premium=body.get("stop_premium"),
+            quantity=qty, entry_premium=entry, stop_premium=stop,
             session_state=_server_spx_session(),
-            last_order_epoch=_LAST_ORDER_EPOCH.get("SPX"),
+            last_order_epoch=_last_entry_epoch(),
         )
-        if r.ok:
-            _LAST_ORDER_EPOCH["SPX"] = time.time()
-        elif (r.data or {}).get("risk"):
+        if (r.data or {}).get("risk"):
             audit("RISK_REJECTION", {"stage": "place_entry", "risk": (r.data or {}).get("risk")})
-        bracket = None
-        if r.ok:
-            bm = get_bracket_manager()
-            b = bm.create(symbol="SPX", osi_key=intent.osi_key, side=intent.side, quantity=qty,
-                          entry_price=entry, stop_price=body.get("stop_premium") or 0,
-                          tp_prices=body.get("tp_prices") or [])
-            bm.transition(b.bracket_id, "PREVIEWED"); bm.transition(b.bracket_id, "SENT")
-            bracket = b.bracket_id
-        audit("ORDER_PLACED", {"ok": r.ok, "preview_id": preview_id, "bracket": bracket})
+        audit("ORDER_PLACED", {"ok": r.ok, "outcome": r.outcome, "preview_id": preview_id})
         audit("BROKER_RESPONSE", {"ok": r.ok, "data": r.data})
-        return jsonify(envelope(r.ok, {"broker": r.data, "bracket_id": bracket},
+        if r.ok or r.outcome == "UNKNOWN":
+            # A marketable limit usually fills at once; get its stop in now.
+            try:
+                orders.sync()
+            except Exception as exc:
+                print(f"post-entry sync failed (worker will retry): {type(exc).__name__}: {exc}", flush=True)
+        return jsonify(envelope(r.ok, {"broker": r.data, "outcome": r.outcome, "safety": orders.snapshot()},
                                 mode=r.mode, errors=r.errors))
 
     # ── APEX 18.0.1 strategy arming / complex order preview and placement ──
@@ -541,6 +587,29 @@ def register_trade_routes(
         return jsonify(envelope(ticket.get("ready_for_preview", False), ticket,
                                 warnings=ticket.get("warnings", []), errors=ticket.get("errors", [])))
 
+    def _net_limit(raw):
+        """Net prices trade in $0.05 steps: round toward the better price for us."""
+        steps = float(raw.get("limit_price") or 0) / 0.05
+        credit = str(raw.get("price_effect") or "NET_DEBIT") == "NET_CREDIT"
+        return round((math.ceil(steps - 1e-6) if credit else math.floor(steps + 1e-6)) * 0.05, 2)
+
+    def _verified_strategy(body):
+        """(intent with server quotes, errors)."""
+        errors = validate_ticket(body)
+        if errors:
+            return None, errors
+        intent = _complex_intent(body)
+        legs = []
+        for leg in intent.legs:
+            row, problems = _verified_contract({"osi_key": leg.osi_key, "side": leg.side,
+                                                "strike": leg.strike, "expiration": leg.expiration})
+            errors.extend(problems)
+            if row:
+                legs.append(replace(leg, osi_key=row["osi_key"], bid=row.get("bid"), ask=row.get("ask"),
+                                    mid=row.get("mid"), quote_age_seconds=row.get("quote_age_seconds"),
+                                    source=row.get("source")))
+        return (None, errors) if errors else (replace(intent, legs=tuple(legs)), [])
+
     def _complex_intent(payload):
         raw = payload.get("intent") or payload
         legs = tuple(ComplexLeg(**{k: v for k, v in leg.items() if k in ComplexLeg.__dataclass_fields__})
@@ -549,7 +618,7 @@ def register_trade_routes(
             symbol=str(raw.get("symbol") or "SPX"), strategy=str(raw.get("strategy") or "CUSTOM"),
             legs=legs, quantity=int(raw.get("quantity") or 1),
             price_effect=str(raw.get("price_effect") or "NET_DEBIT"),
-            limit_price=float(raw.get("limit_price") or 0),
+            limit_price=_net_limit(raw),
             time_in_force=str(raw.get("time_in_force") or "DAY"),
             order_type=str(raw.get("order_type") or "LIMIT"),
             all_or_none=bool(raw.get("all_or_none", False)),
@@ -559,72 +628,76 @@ def register_trade_routes(
     @app.route("/api/trade/spx/preview-strategy", methods=["POST"])
     def _preview_strategy():
         body = request.get_json(silent=True) or {}
-        errors = validate_ticket(body)
-        max_loss = ((body.get("economics") or {}).get("max_loss"))
-        if max_loss is not None and float(max_loss) > guard.RiskLimits.from_env().max_risk_dollars:
-            errors.append(f"Maximum loss ${float(max_loss):.2f} exceeds APEX risk limit.")
+        try:
+            intent, errors = _verified_strategy(body)
+        except (TypeError, ValueError) as exc:
+            intent, errors = None, [f"Strategy ticket is malformed: {exc}"]
         if errors:
             audit("COMPLEX_PREVIEW_REJECTED", {"errors": errors})
             return jsonify(envelope(False, {"state": "ARMED_EXECUTION_BLOCKED"}, errors=errors))
-        intent = _complex_intent(body)
         # Preview is not an execution authorization. Still validate RTH before
         # any broker-facing complex preview. Placement repeats this validation.
+        max_loss, _ = guard.strategy_max_loss(intent)
+        economics = {**(body.get("economics") or {}), "max_loss": max_loss}
         precheck = guard.validate_complex_entry(
-            intent=intent, economics=body.get("economics") or {},
-            session_state=_server_spx_session())
+            intent=intent, economics=economics,
+            session_state=_server_spx_session(),
+            last_order_epoch=_last_entry_epoch(), now_epoch=time.time())
         if not precheck.allow:
-            return jsonify(envelope(False, {"risk": precheck.to_dict()},
+            audit("COMPLEX_PREVIEW_REJECTED", {"errors": precheck.reasons})
+            return jsonify(envelope(False, {"risk": precheck.to_dict(), "economics": economics},
                                     errors=precheck.reasons))
+        intent = replace(intent, client_order_id=safety_state.new_client_order_id())
         r = _adapter().preview_complex_order(intent)
         preview_id = (r.data or {}).get("preview_id")
         if r.ok and preview_id:
             get_execution_boundary().register_complex_preview(
-                str(preview_id), intent=intent, economics=body.get("economics") or {},
+                str(preview_id), intent=intent, economics=economics,
                 session_state=_server_spx_session(),
                 governance=_governance_snapshot())
         data = {"state": "PREVIEWED" if r.ok else "ARMED_EXECUTION_BLOCKED",
                 "intent": intent.to_dict(), "broker": r.data,
-                "preview_id": preview_id, "economics": body.get("economics") or {}}
+                "preview_id": preview_id, "economics": economics}
         audit("COMPLEX_PREVIEW_RESPONSE", {"ok": r.ok, "strategy": intent.strategy,
                                            "preview_id": data.get("preview_id"), "legs": len(intent.legs)})
         return jsonify(envelope(r.ok, data, mode=r.mode, warnings=r.warnings, errors=r.errors))
 
     @app.route("/api/trade/spx/place-strategy", methods=["POST"])
     def _place_strategy():
-        if os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() != "true":
+        if not _entries_enabled():
             return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
         body = request.get_json(silent=True) or {}
-        if not body.get("confirmed"):
+        if body.get("confirmed") is not True:
             return jsonify(envelope(False, errors=["Explicit human confirmation is required."]))
         if not body.get("preview_id"):
             return jsonify(envelope(False, errors=["A valid broker preview_id is required."]))
-        errors = validate_ticket(body)
+        try:
+            intent, errors = _verified_strategy(body)
+        except (TypeError, ValueError) as exc:
+            intent, errors = None, [f"Strategy ticket is malformed: {exc}"]
         if errors:
             return jsonify(envelope(False, errors=errors))
-        intent = _complex_intent(body)
         r = get_execution_boundary().execute_complex(
             adapter=_adapter(), preview_id=str(body.get("preview_id")), intent=intent,
-            economics=body.get("economics") or {},
+            economics={"direction": (body.get("economics") or {}).get("direction")},
             session_state=_server_spx_session(),
-            last_order_epoch=_LAST_ORDER_EPOCH.get("SPX"))
-        if r.ok:
-            _LAST_ORDER_EPOCH["SPX"] = time.time()
-        audit("COMPLEX_ORDER_PLACED", {"ok": r.ok, "strategy": intent.strategy,
+            last_order_epoch=_last_entry_epoch())
+        audit("COMPLEX_ORDER_PLACED", {"ok": r.ok, "outcome": r.outcome, "strategy": intent.strategy,
                                        "legs": len(intent.legs), "preview_id": body.get("preview_id")})
-        return jsonify(envelope(r.ok, {"state": "SUBMITTED" if r.ok else "BLOCKED", "broker": r.data},
+        state = "SUBMITTED" if r.ok else "UNKNOWN" if r.outcome == "UNKNOWN" else "BLOCKED"
+        return jsonify(envelope(r.ok, {"state": state, "broker": r.data},
                                 mode=r.mode, warnings=r.warnings, errors=r.errors))
 
     @app.route("/api/trade/spx/active-position")
     def _active_position():
-        bm = get_bracket_manager()
-        brackets = [b.to_dict() for b in bm.open_brackets()]
         pos = _adapter().get_positions(_adapter().account_id_key) if _adapter().configured else None
-        return jsonify(envelope(True, {"brackets": brackets,
+        return jsonify(envelope(True, {"brackets": orders.open_trades(),
                                        "positions": (pos.data if pos and pos.ok else {})}))
 
     # ── change (drag stop / TP) ──────────────────────────────────────────
     @app.route("/api/trade/spx/preview-change", methods=["POST"])
     def _preview_change():
+        """Risk check of a dragged line. No broker call: stops move by cancel and replace."""
         body = request.get_json(silent=True) or {}
         line = str(body.get("line", "")).upper()
         new_price = body.get("new_price")
@@ -639,86 +712,87 @@ def register_trade_routes(
         audit("DRAG_EVENT", {"line": line, "new_price": new_price, "risk": decision.to_dict()})
         if not decision.allow:
             audit("DRAG_REJECTED", {"line": line, "reasons": decision.reasons})
-            return jsonify(envelope(False, {"risk": decision.to_dict()}, errors=decision.reasons))
-        order_id = body.get("order_id")
-        ci = ChangeIntent(order_id=order_id or "",
-                          new_limit_price=new_price if line != "STOP" else None,
-                          new_stop_price=new_price if line == "STOP" else None, tag=line)
-        r = _adapter().preview_change_order(order_id, ci) if order_id else None
-        preview_id = ((r.data or {}).get("preview_id") if r else None)
-        risk_context = {
-            "line": line, "new_price": new_price,
-            "entry_premium": body.get("entry_premium"), "current_premium": body.get("current_premium"),
-            "levels": body.get("levels") or {}, "side": body.get("side", "CALL"),
-            "position_qty": int(body.get("position_qty") or 0), "exit_qty": body.get("exit_qty"),
-            "breakeven_armed": bool(body.get("breakeven_armed")),
-        }
-        if r and r.ok and preview_id and order_id:
-            get_execution_boundary().register_change_preview(
-                str(preview_id), order_id=str(order_id), change_intent=ci, risk_context=risk_context)
-        data = {"risk": decision.to_dict(),
-                "broker": (r.data if r else {}), "preview_id": preview_id,
-                "change": ci.to_dict()}
-        ok = decision.allow and (r.ok if r else True)
-        return jsonify(envelope(ok, data, warnings=decision.warnings,
-                                errors=(r.errors if r else [])))
+        warnings = list(decision.warnings)
+        if line.startswith("TP"):
+            warnings.append("Targets are drawn on the chart only; APEX sends no target order.")
+        return jsonify(envelope(decision.allow, {"risk": decision.to_dict()}, warnings=warnings,
+                                errors=[] if decision.allow else decision.reasons))
 
     @app.route("/api/trade/spx/place-change", methods=["POST"])
     def _place_change():
-        if os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() != "true":
-            return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
+        """Move the resting stop. Allowed whenever trading is on, whatever the entry limits say."""
         body = request.get_json(silent=True) or {}
-        if not body.get("confirmed") and guard.RiskLimits.from_env().require_confirmation:
+        if _need_confirmation(body):
             return jsonify(envelope(False, errors=["Confirmation required (confirmed=true)."]))
-        line = str(body.get("line", "")).upper()
-        new_price = body.get("new_price")
-        order_id = body.get("order_id")
-        preview_id = body.get("preview_id")
-        ci = ChangeIntent(order_id=order_id or "",
-                          new_limit_price=new_price if line != "STOP" else None,
-                          new_stop_price=new_price if line == "STOP" else None, tag=line)
-        risk_context = {
-            "line": line, "new_price": new_price,
-            "entry_premium": body.get("entry_premium"), "current_premium": body.get("current_premium"),
-            "levels": body.get("levels") or {}, "side": body.get("side", "CALL"),
-            "position_qty": int(body.get("position_qty") or 0), "exit_qty": body.get("exit_qty"),
-            "breakeven_armed": bool(body.get("breakeven_armed")),
-        }
-        r = get_execution_boundary().execute_change(
-            adapter=_adapter(), preview_id=str(preview_id or ""), order_id=str(order_id or ""),
-            change_intent=ci, risk_context=risk_context)
-        audit("CHANGE_ORDER", {"ok": r.ok, "line": line, "new_price": new_price, "order_id": order_id})
-        return jsonify(envelope(r.ok, {"broker": r.data}, mode=r.mode, errors=r.errors))
+        if str(body.get("line", "")).upper() != "STOP":
+            return jsonify(envelope(False, errors=["Only the stop is an order at E*TRADE; other lines are chart marks."])), 409
+        try:
+            result = orders.move_stop(str(body.get("osi_key") or ""), float(body.get("new_price")),
+                                      allow_lower=body.get("allow_lower") is True)
+        except (TypeError, ValueError):
+            return jsonify(envelope(False, errors=["new_price must be a number."])), 400
+        audit("CHANGE_ORDER", {"line": "STOP", "new_price": body.get("new_price"), "result": result})
+        return jsonify(envelope(result["ok"], result, mode=_adapter().mode,
+                                errors=[result["error"]] if result.get("error") else []))
 
+    # ── closing risk: never gated by entry routing, kill switch or limits ─
     @app.route("/api/trade/spx/cancel-order", methods=["POST"])
     def _cancel_order():
-        if os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() != "true":
-            return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
         body = request.get_json(silent=True) or {}
         order_id = body.get("order_id")
         if not order_id:
             return jsonify(envelope(False, errors=["order_id required"]))
-        if not body.get("confirmed") and guard.RiskLimits.from_env().require_confirmation:
+        if _need_confirmation(body):
             return jsonify(envelope(False, errors=["Confirmation required to cancel an order (confirmed=true)."]))
-        r = get_execution_boundary().execute_cancel(adapter=_adapter(), order_id=str(order_id))
-        audit("CANCEL_ORDER", {"ok": r.ok, "order_id": order_id})
-        return jsonify(envelope(r.ok, {"broker": r.data}, mode=r.mode, errors=r.errors))
+        result = orders.cancel(str(order_id))
+        audit("CANCEL_ORDER", {"order_id": order_id, "result": result})
+        return jsonify(envelope(result["ok"], result, mode=_adapter().mode,
+                                errors=[result["error"]] if result.get("error") else []))
+
+    @app.route("/api/trade/spx/close-position", methods=["POST"])
+    def _close_position():
+        body = request.get_json(silent=True) or {}
+        if _need_confirmation(body):
+            return jsonify(envelope(False, errors=["Confirmation required to close (confirmed=true)."]))
+        try:
+            quantity = int(body["quantity"]) if body.get("quantity") else None
+            if quantity is not None and quantity <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return jsonify(envelope(False, errors=["quantity must be a positive whole number."])), 400
+        result = orders.close(str(body.get("osi_key") or ""), quantity)
+        audit("CLOSE_REQUEST", {"osi_key": body.get("osi_key"), "result": result})
+        return jsonify(envelope(result["ok"], result, mode=_adapter().mode,
+                                errors=[result["error"]] if result.get("error") else []))
 
     @app.route("/api/trade/spx/flatten", methods=["POST"])
     def _flatten():
-        if os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() != "true":
-            return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
         body = request.get_json(silent=True) or {}
-        if not body.get("confirmed") and guard.RiskLimits.from_env().require_confirmation:
+        if _need_confirmation(body):
             return jsonify(envelope(False, errors=["Confirmation required to flatten (confirmed=true)."]))
-        bracket_id = body.get("bracket_id")
-        bm = get_bracket_manager()
-        result: Dict[str, Any] = {"flattened": None}
-        if bracket_id and bm.get(bracket_id):
-            b = bm.flatten(bracket_id)
-            result["flattened"] = b.to_dict()
-        audit("FLATTEN_REQUEST", {"bracket_id": bracket_id})
-        return jsonify(envelope(True, result))
+        result = orders.flatten()
+        audit("FLATTEN_RESULT", result)
+        errors = [] if result["flat"] else [result.get("error") or "Not flat yet; APEX keeps working on it."]
+        return jsonify(envelope(result["flat"], result, mode=_adapter().mode, errors=errors))
+
+    @app.route("/api/trade/spx/order-safety")
+    def _order_safety_view():
+        data = {**orders.snapshot(), "trading_enabled": _adapter().trading_enabled,
+                "entry_routing_enabled": _entries_enabled()}
+        if request.args.get("check") == "1":
+            data["entry_blockers"] = orders.entry_blockers(_adapter())
+        return jsonify(envelope(True, data, mode=_adapter().mode))
+
+    @app.route("/api/trade/spx/settle-order", methods=["POST"])
+    def _settle_order():
+        """User's answer when APEX cannot tell what happened to an order."""
+        body = request.get_json(silent=True) or {}
+        if body.get("confirmed") is not True:
+            return jsonify(envelope(False, errors=["Confirmation required (confirmed=true)."]))
+        result = orders.settle_unknown(str(body.get("client_order_id") or ""), str(body.get("order_id") or ""),
+                                       body.get("not_placed") is True)
+        audit("ORDER_SETTLED_BY_USER", {"request": body, "result": result})
+        return jsonify(envelope(result["ok"], result, errors=[result["error"]] if result.get("error") else []))
 
     @app.route("/api/trade/spx/audit-log")
     def _audit_log():

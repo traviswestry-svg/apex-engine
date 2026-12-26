@@ -13,8 +13,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from engine.execution.broker_interface import OrderIntent
+from engine.execution.osi import canonical
 
-_TERMINAL = {"FILLED", "REJECTED", "CANCELED", "EXPIRED"}
+# Only an order that may still trade holds up the next exit. A prepared but
+# unconfirmed order, or a count that did not reconcile, must not.
+_IN_FLIGHT = {"SUBMITTING", "ACCEPTED", "PARTIALLY_FILLED", "UNKNOWN"}
 _VALID_STATES = {
     "CREATED", "AWAITING_CONFIRMATION", "SUBMITTING", "ACCEPTED",
     "PARTIALLY_FILLED", "FILLED", "REJECTED", "CANCELED", "EXPIRED",
@@ -70,7 +73,7 @@ def build_control_status(
     blockers = list(readiness.get("blockers") or [])
     pending = dict(session.get("active_order") or {})
     pending_state = str(pending.get("state") or "")
-    pending_open = bool(pending and pending_state not in _TERMINAL)
+    pending_open = bool(pending and pending_state in _IN_FLIGHT)
 
     checks = [
         {"name": "Phase 9 gate", "passed": readiness.get("gate") == "READY_FOR_USER_CONFIRMATION", "detail": str(readiness.get("gate") or "NO_PREVIEW")},
@@ -184,11 +187,16 @@ def reconcile_position(record: Dict[str, Any], positions: Any) -> Dict[str, Any]
     intent = dict(record.get("intent") or {})
     osi = str(intent.get("osi_key") or "")
     expected_reduction = _i(intent.get("quantity"), 0)
+    if record.get("filled_quantity") is not None:
+        expected_reduction = _i(record.get("filled_quantity"), 0)
     before = _i(record.get("broker_quantity_before"), 0)
-    match = next((p for p in positions if str(p.get("osi_key") or p.get("symbol") or "") == osi), None)
-    after = _i((match or {}).get("quantity"), 0)
+    # Compare parsed contracts. A key that cannot be read is not "zero held".
+    key = canonical(osi)
+    readable = bool(key) and all(canonical(p.get("osi_key")) for p in positions
+                                 if str(p.get("security_type") or "OPTN").upper().startswith("OPT"))
+    after = sum(_i(p.get("quantity"), 0) for p in positions if key and canonical(p.get("osi_key")) == key)
     expected_after = max(0, before - expected_reduction)
-    matched = after == expected_after
+    matched = readable and record.get("broker_quantity_before") is not None and after == expected_after
     return {
         "status": "MATCHED" if matched else "RECONCILIATION_REQUIRED",
         "symbol": osi,

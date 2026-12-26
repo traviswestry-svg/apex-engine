@@ -13,7 +13,7 @@ import re
 
 ET = ZoneInfo("America/New_York")
 KNOWN_SPXO_EXPIRATIONS = {"2026-11-18": "2026-11-17T17:00:00-05:00", "2026-12-16": "2026-12-15T17:00:00-05:00"}
-ROOT_PATTERN = re.compile(r"^(?:O:)?(SPXW|SPXO|SPX)(?=\s|\d|$)", re.IGNORECASE)
+ROOT_PATTERN = re.compile(r"^(?:O:)?(SPXW|SPXO|SPX)(?=[\s\-]|\d|$)", re.IGNORECASE)
 
 
 def option_root(value: Any) -> str | None:

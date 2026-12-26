@@ -63,6 +63,7 @@ class OrderIntent:
     time_in_force: str = "DAY"
     price_type_note: str = ""        # free-form APEX annotation
     tag: str = ""                    # APEX bracket leg tag: ENTRY|STOP|TP1|TP2|TP3|FLATTEN
+    client_order_id: str = ""        # same id for preview, placement and reconciliation
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -90,6 +91,9 @@ class BrokerResult:
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     timestamp: str = ""
+    # Order calls only. ACCEPTED: broker returned an order id. REJECTED: the broker
+    # refused it. NOT_SENT: it never left. UNKNOWN: it may exist at the broker.
+    outcome: str = ""
 
     def __post_init__(self) -> None:
         if not self.timestamp:
@@ -99,6 +103,7 @@ class BrokerResult:
         return {
             "ok": self.ok, "mode": self.mode, "data": self.data,
             "warnings": self.warnings, "errors": self.errors, "timestamp": self.timestamp,
+            **({"outcome": self.outcome} if self.outcome else {}),
         }
 
 
@@ -126,6 +131,9 @@ class BrokerInterface:
         raise NotImplementedError
 
     def get_positions(self, account_id_key: str) -> BrokerResult:
+        raise NotImplementedError
+
+    def list_orders(self, from_date: dt.date, to_date: dt.date) -> BrokerResult:
         raise NotImplementedError
 
     def get_option_chain(self, symbol: str, expiration: dt.date, side: str) -> BrokerResult:
