@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from engine.execution.broker_interface import BrokerResult, OrderIntent, ChangeIntent
 from engine.execution import trade_risk_guard as guard
+from engine.execution.safety_policy_691050 import LOCK_REASON
 from engine.execution import canonical_governance as gov
 from engine.execution import osi as osi_mod
 
@@ -132,48 +133,8 @@ class CanonicalExecutionBoundary:
     def _open_risk(self, *, adapter: Any, kind: str, intent: Any, legs: List[Dict[str, Any]],
                    send: Callable[[], BrokerResult], stop_plan: Optional[float] = None) -> BrokerResult:
         """Last gate, ledger write and broker call for an opening order, as one step."""
-        if self._safety is None:
-            return send()
-
-        def refuse(reasons: List[str]) -> BrokerResult:
-            return BrokerResult(ok=False, mode=_mode(adapter), data={"safety": {"blockers": reasons}},
-                                errors=reasons, outcome="NOT_SENT")
-
-        safety = self._safety()
-        if safety is None:
-            return refuse(["Order safety is not running; refusing to open risk."])
-        sent = False
-        try:
-            with safety.store.exclusive():
-                blockers = safety.entry_blockers(adapter, [leg["osi"] for leg in legs])
-                if blockers:
-                    return refuse(blockers)
-                cid = intent.client_order_id
-                if not cid:
-                    return refuse(["The previewed order has no client order id; preview it again."])
-                first = legs[0] if len(legs) == 1 else {}
-                safety.store.begin_order(
-                    client_order_id=cid, kind=kind, quantity=intent.quantity, legs=legs, stop_plan=stop_plan,
-                    osi=first.get("osi", ""), side=getattr(intent, "side", ""), action=first.get("action", ""),
-                    price_type=getattr(intent, "price_effect", intent.order_type), limit_price=intent.limit_price)
-                sent = True
-                try:
-                    result = send()
-                except Exception as exc:
-                    result = BrokerResult(ok=False, mode=_mode(adapter), outcome="UNKNOWN",
-                                          errors=[f"{type(exc).__name__} while sending"])
-                _record_result(safety.store, cid, result)
-        except Exception as exc:
-            if not sent:
-                return refuse([f"Safety state could not be written ({type(exc).__name__}); nothing was sent."])
-            # The ledger row still says SENDING, which keeps new entries blocked.
-            result = BrokerResult(ok=False, mode=_mode(adapter), outcome="UNKNOWN",
-                                  errors=[f"Result could not be saved ({type(exc).__name__})."])
-        if not result.ok and result.outcome not in {"REJECTED", "NOT_SENT"}:
-            result.outcome = "UNKNOWN"
-            result.errors = ["E*TRADE did not confirm this order, so it may exist. Do not send it again. "
-                             "New entries stay blocked until APEX finds the answer.", *result.errors]
-        return result
+        # No env flag or synthetic safety object can arm opening risk in this release.
+        return BrokerResult(ok=False, mode=_mode(adapter), errors=[LOCK_REASON], outcome="NOT_SENT")
 
     def register_preview(self, preview_id: str, *, contract: Dict[str, Any], quantity: int,
                          entry_premium: float, stop_premium: float, session_state: str,
@@ -351,33 +312,7 @@ class CanonicalExecutionBoundary:
 
     def execute_change(self, *, adapter: Any, preview_id: str, order_id: str,
                        change_intent: ChangeIntent, risk_context: Dict[str, Any]) -> BrokerResult:
-        if not preview_id or not order_id:
-            return BrokerResult(ok=False, mode=_mode(adapter), errors=["order_id and preview_id are required for order changes."])
-        with self._lock:
-            rec = self._change_previews.get(str(preview_id))
-            if rec is None:
-                return BrokerResult(ok=False, mode=_mode(adapter), errors=["Unknown change preview_id; preview the change again."])
-            if rec.consumed:
-                return BrokerResult(ok=False, mode=_mode(adapter), errors=["Change preview already consumed; duplicate mutation blocked."])
-            if time.time() - rec.created_at > _preview_ttl():
-                self._change_previews.pop(str(preview_id), None)
-                return BrokerResult(ok=False, mode=_mode(adapter), errors=["Change preview expired; preview the change again."])
-            if rec.order_id != str(order_id) or rec.change_intent.to_dict() != change_intent.to_dict():
-                return BrokerResult(ok=False, mode=_mode(adapter), errors=["Change intent differs from preview; preview the change again."])
-
-        decision = guard.validate_line_drag(**risk_context)
-        if not decision.allow:
-            return BrokerResult(ok=False, mode=_mode(adapter), data={"risk": decision.to_dict()}, errors=decision.reasons)
-        with self._lock:
-            rec = self._change_previews.get(str(preview_id))
-            if rec is None or rec.consumed:
-                return BrokerResult(ok=False, mode=_mode(adapter), errors=["Change preview is no longer executable."])
-            rec.consumed = True
-        result = adapter.place_change_order(order_id, preview_id, change_intent)
-        if not result.ok:
-            with self._lock:
-                self._change_previews.pop(str(preview_id), None)
-        return result
+        return BrokerResult(ok=False, mode=_mode(adapter), errors=[LOCK_REASON + ":ORDER_CHANGE"], outcome="NOT_SENT")
 
     def execute_cancel(self, *, adapter: Any, order_id: str) -> BrokerResult:
         if not order_id:

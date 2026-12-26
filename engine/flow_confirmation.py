@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+from engine.point_in_time_691050 import timestamp, finite
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo
@@ -20,7 +21,7 @@ CONFIRMATION_VERSION = "9.4.1_LIVE_FLOW_CONFIRMATION"
 
 def _f(v: Any) -> Optional[float]:
     try:
-        return None if v is None else float(v)
+        return finite(v)
     except (TypeError, ValueError):
         return None
 
@@ -58,10 +59,19 @@ def market_snapshot(last_result: Dict[str, Any], *, observed_at: Optional[dt.dat
         if liq is not None:
             break
 
-    now = observed_at or dt.datetime.now(EASTERN)
+    # The caller must supply a verified simultaneous snapshot, or the source
+    # must expose explicit SPX and ES event timestamps. Scan time is not price time.
+    now = timestamp(observed_at)
+    if now is None:
+        a = timestamp((instruments.get("SPX") or {}).get("observed_at"))
+        b = timestamp((instruments.get("ES") or {}).get("observed_at"))
+        if a is not None and b is not None and abs((a-b).total_seconds()) <= 2:
+            now = min(a,b)
+    if now is not None:
+        now = now.astimezone(EASTERN)
     return {
-        "observed_at": now.isoformat(),
-        "observed_at_et_seconds": now.hour * 3600 + now.minute * 60 + now.second,
+        "observed_at": now.isoformat() if now else None,
+        "observed_at_et_seconds": now.hour * 3600 + now.minute * 60 + now.second if now else None,
         "spx_price": spx,
         "es_price": es,
         "liquidity_score": liq,
@@ -80,12 +90,12 @@ def signed_delta_total(events: Iterable[Dict[str, Any]]) -> Optional[float]:
         f = ev.get("observable_facts") or {}
         delta = _f(f.get("delta"))
         contracts = _f(f.get("contracts"))
-        if delta is None or contracts is None:
-            continue
+        if delta is None or contracts is None or contracts <= 0:
+            return None
         agg = str(ev.get("execution_aggression") or "")
         sign = 1.0 if agg in ("AGGRESSIVE_BUY", "BUY") else -1.0 if agg in ("AGGRESSIVE_SELL", "SELL") else 0.0
         if sign == 0:
-            continue
+            return None
         total += sign * delta * contracts * 100.0
         measured += 1
     return round(total, 4) if measured else None
@@ -108,6 +118,7 @@ class _Record:
     baseline: Dict[str, Any]
     baseline_signed_delta: Optional[float]
     observations: List[Dict[str, Any]] = field(default_factory=list)
+    members: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 class FlowConfirmationTracker:
@@ -121,21 +132,49 @@ class FlowConfirmationTracker:
                 snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         with self._lock:
+            stamp = timestamp(snapshot.get("observed_at"))
+            if stamp is None or finite(snapshot.get("spx_price")) is None or finite(snapshot.get("es_price")) is None:
+                return [dict(c, post_cluster_confirmation={"confirmation": {}, "reason": "MARK_EVENT_TIME_UNVERIFIED"}) for c in clusters]
+            self._records = {k:r for k,r in self._records.items()
+                             if 0 <= (stamp-timestamp(r.baseline["observed_at"])).total_seconds() <= 300}
             for original in clusters:
                 cl = dict(original)
                 cid = str(cl.get("cluster_id") or "")
-                if not cid:
-                    out.append(cl)
+                key = tuple(cl.get(k) for k in ("ticker","option_type","expiration","directional_interpretation"))
+                ids = set(cl.get("member_event_ids") or [])
+                members = {}
+                for eid in ids:
+                    ev = events_by_id.get(eid) or {}
+                    event = timestamp((ev.get("observable_facts") or {}).get("event_at"))
+                    if event and 0 <= (stamp-event).total_seconds() <= 300 and event.astimezone(EASTERN).date()==stamp.astimezone(EASTERN).date():
+                        members[eid] = ev
+                if not cid or any(x is None for x in key) or not ids or set(members) != ids:
+                    out.append(dict(cl, post_cluster_confirmation={"confirmation":{}, "reason":"PRINT_EVENT_TIME_UNVERIFIED"}))
                     continue
-                members = [events_by_id[e] for e in cl.get("member_event_ids", []) if e in events_by_id]
-                current_delta = signed_delta_total(members)
-                rec = self._records.get(cid)
-                if rec is None:
-                    rec = _Record(dict(cl), dict(snapshot), current_delta)
-                    self._records[cid] = rec
-                rec.observations.append(dict(snapshot, signed_delta=current_delta))
-                rec.observations = rec.observations[-20:]
+                matches = [(k,r) for k,r in self._records.items()
+                           if tuple(r.cluster.get(x) for x in ("ticker","option_type","expiration","directional_interpretation"))==key
+                           and set(r.members) & ids]
+                if len(matches)>1:
+                    out.append(dict(cl, post_cluster_confirmation={"confirmation":{}, "reason":"CAMPAIGN_AMBIGUOUS"}))
+                    continue
+                if matches:
+                    campaign, rec = matches[0]
+                else:
+                    campaign = cid
+                    rec = _Record(dict(cl), dict(snapshot), signed_delta_total(members.values()), members=dict(members))
+                    self._records[campaign] = rec
+                base_time = timestamp(rec.baseline["observed_at"])
+                # A late or replayed old event must not increase persistence.
+                for eid, ev in members.items():
+                    event = timestamp(ev["observable_facts"]["event_at"])
+                    if event > base_time and eid not in rec.members:
+                        rec.members[eid] = ev
+                current_delta = signed_delta_total(rec.members.values())
+                if not rec.observations or stamp > timestamp(rec.observations[-1]["observed_at"]):
+                    rec.observations.append(dict(snapshot, signed_delta=current_delta))
+                    rec.observations = rec.observations[-100:]
                 confirmation, metrics = self._evaluate(rec, cl)
+                cl["campaign_id"] = campaign
                 cl["post_cluster_confirmation"] = metrics
                 cl["flow_authenticity"] = assess_cluster_authenticity(cl, confirmation=confirmation)
                 cl["directional_confidence_adjusted"] = round(
@@ -144,7 +183,7 @@ class FlowConfirmationTracker:
         return out
 
     def _evaluate(self, rec: _Record, cl: Dict[str, Any]) -> tuple[Dict[str, Optional[bool]], Dict[str, Any]]:
-        end = _secs(cl.get("end_time"))
+        end = timestamp(rec.baseline.get("observed_at"))
         direction = cl.get("directional_interpretation")
         base = rec.baseline
         observations = rec.observations
@@ -152,7 +191,7 @@ class FlowConfirmationTracker:
         def at_horizon(seconds: int) -> Optional[Dict[str, Any]]:
             if end is None:
                 return None
-            eligible = [o for o in observations if (o.get("observed_at_et_seconds") or 0) - end >= seconds]
+            eligible = [o for o in observations if seconds <= (timestamp(o["observed_at"])-end).total_seconds() <= seconds+30]
             return eligible[0] if eligible else None
 
         o30, o120 = at_horizon(30), at_horizon(120)
@@ -179,7 +218,8 @@ class FlowConfirmationTracker:
             "liquidity_response": liq_resp,
         }
         return confirmation, {
-            "version": CONFIRMATION_VERSION,
+            "version": "69.10.50",
+            "observed_at": o120.get("observed_at") if o120 else None,
             "baseline": base,
             "horizon_30s_observed": o30 is not None,
             "horizon_2m_observed": o120 is not None,

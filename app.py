@@ -2590,9 +2590,13 @@ def get_live_intraday_bars(ticker: str, multiplier: int = 5, limit_days: int = 3
         return bars
     now = now_et()
     limit = INDEX_MAX_BAR_AGE_SECONDS if polygon_bar_ticker(ticker).startswith("I:") else EQUITY_MAX_BAR_AGE_SECONDS
-    since_open = (now - now.replace(hour=9, minute=30, second=0, microsecond=0)).total_seconds()
-    if since_open <= limit:
-        return bars  # today's first bars may not have printed yet
+    if polygon_bar_ticker(ticker).startswith("I:"):
+        from engine.point_in_time_691050 import completed_index_bars
+        return completed_index_bars(bars, now, multiplier=multiplier, max_age=90)
+    bars = [b for b in bars if safe_float(b.get("t"), 0) > 0
+            and safe_float(b.get("t"), 0)/1000 + multiplier*60 <= now.timestamp()]
+    if not bars:
+        return []
     age = now.timestamp() - safe_float(bars[-1].get("t")) / 1000.0 - multiplier * 60
     if age > limit:
         print(f"STALE INTRADAY BARS {ticker}: last bar closed {age:.0f}s ago (limit {limit}s); ignored.", flush=True)
@@ -3083,28 +3087,23 @@ def normalize_signal_ticker(ticker: str) -> str:
 
 
 def signal_is_fresh(sig: Optional[Dict[str, Any]]) -> bool:
-    if not sig:
+    from engine.point_in_time_691050 import timestamp
+    if not sig or not sig.get("event_key"):
         return False
-    try:
-        ts = dt.datetime.fromisoformat(sig.get("received_at", ""))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=dt.timezone.utc)
-        return (dt.datetime.now(dt.timezone.utc) - ts).total_seconds() <= SIGNAL_TTL_SECONDS
-    except Exception:
-        return False
+    observed = timestamp(sig.get("observed_at"))
+    return observed is not None and 0 <= (dt.datetime.now(dt.timezone.utc)-observed).total_seconds() <= min(SIGNAL_TTL_SECONDS, 90)
 
 
 def signal_age_seconds(sig: Optional[Dict[str, Any]]) -> Optional[int]:
     """Age of latest Pine/TradingView signal in seconds."""
-    if not sig:
+    from engine.point_in_time_691050 import timestamp
+    if not sig or not sig.get("event_key"):
         return None
-    try:
-        ts = dt.datetime.fromisoformat(sig.get("received_at", ""))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=dt.timezone.utc)
-        return max(0, int((dt.datetime.now(dt.timezone.utc) - ts).total_seconds()))
-    except Exception:
+    observed = timestamp(sig.get("observed_at"))
+    if observed is None:
         return None
+    age = (dt.datetime.now(dt.timezone.utc)-observed).total_seconds()
+    return int(age) if age >= 0 else None
 
 
 def signal_seconds_remaining(sig: Optional[Dict[str, Any]]) -> int:
@@ -7056,7 +7055,10 @@ def api_assistant():
         TRADE_ASSISTANT_STATE["last_decision"] = assistant
     return jsonify({"ok": True, "version": VERSION, "ticker": ticker, "flow": flow_item, "assistant": assistant})
 
-_TV_EVENTS = _tv_guard.WebhookEventStore(lambda: get_db_connection())
+# Separate non-healing durable claim ledger; never reuse a healed trading DB.
+_TV_EVENTS = _tv_guard.WebhookEventStore(lambda: canonical_sqlite_connect(
+    os.getenv("APEX_WEBHOOK_EVENT_DB", os.path.join(os.path.dirname(DB_PATH) or ".", "apex_tv_webhook_events.db")),
+    timeout=10, heal=False))
 
 
 def _record_tv_management(payload: Dict[str, Any], item: Any, ticker: str) -> Dict[str, Any]:
@@ -7081,7 +7083,8 @@ def _record_tv_management(payload: Dict[str, Any], item: Any, ticker: str) -> Di
             last = TRADE_ASSISTANT_STATE.get("last_signal") or {}
             entry_bar = _tv_guard.parse_bar_time(last.get("bar_time"))
             if (last.get("ticker") == ticker and last.get("signal") == item.side
-                    and item.bar_time is not None and entry_bar is not None and item.bar_time >= entry_bar):
+                    and last.get("strategy_id") == payload.get("strategy_id")
+                    and item.bar_time is not None and entry_bar is not None and item.bar_time > entry_bar):
                 TRADE_ASSISTANT_STATE.update({
                     "last_signal": None, "last_decision": None, "fresh_signal": False, "alert": False,
                     "state": "SIGNAL_EXITED", "priority": "INFO",
@@ -7110,30 +7113,13 @@ def tv_signal():
         # Loud server-side log: a silent webhook outage means no Pine
         # confirmations reach the execution engine for the whole session.
         # Log lengths only — never the received value.
-        print(f"WEBHOOK REJECTED (bad secret): received len={len(secret)}, expected len={len(WEBHOOK_SECRET)}, ticker={payload.get('ticker')!r}, source={payload.get('source', payload.get('system'))!r}", flush=True)
+        print("WEBHOOK REJECTED (bad secret)", flush=True)
         return jsonify({"ok": False, "error": "bad secret"}), 403
 
-    # APEX 66.5.0 — a dedicated TradingView BPSPX alert may update daily
-    # breadth without being misclassified as an executable trade signal.
-    bpspx_value = safe_float(payload.get("bpspx"), -1.0)
-    if str(payload.get("source") or "").upper() in {"APEX_BREADTH", "BPSPX"} and 0 <= bpspx_value <= 100:
-        observed_at = dt.datetime.now(dt.timezone.utc).isoformat()
-        with STATE_LOCK:
-            observations = list(SCANNER_STATE.get("bpspx_history") or [])
-            previous = safe_float(SCANNER_STATE.get("bpspx"), -1.0)
-            observations.append(bpspx_value)
-            SCANNER_STATE["bpspx"] = bpspx_value
-            SCANNER_STATE["bpspx_previous"] = previous if previous >= 0 else None
-            SCANNER_STATE["bpspx_history"] = observations[-100:]
-            SCANNER_STATE["bpspx_observed_at"] = observed_at
-        breadth = build_breadth_regime({
-            "bpspx": bpspx_value,
-            "bpspx_previous": previous if previous >= 0 else None,
-            "bpspx_history": observations,
-            "bpspx_source": "tradingview_bpspx",
-            "bpspx_observed_at": observed_at,
-        }) if BREADTH_REGIME_AVAILABLE and build_breadth_regime is not None else {}
-        return jsonify({"ok": True, "version": VERSION, "accepted": "BPSPX", "breadth_regime": breadth})
+    # BPSPX used an ingestion-time freshness bypass. Until its separate
+    # provider event-time contract is audited, it cannot update market state.
+    if str(payload.get("source") or "").upper() in {"APEX_BREADTH", "BPSPX"}:
+        return jsonify({"ok": False, "error": "BREADTH_EVENT_TIME_CONTRACT_UNVERIFIED"}), 409
 
     ticker = normalize_signal_ticker(str(payload.get("ticker", ASSISTANT_TICKER)))
     now = dt.datetime.now(dt.timezone.utc)
@@ -7145,20 +7131,56 @@ def tv_signal():
               f"ticker={ticker[:20]!r} bar_age={item.bar_age_seconds}", flush=True)
         return jsonify({"ok": False, "error": item.reason, **summary}), item.http_status
     key = _tv_guard.event_key(payload, item)
-    if not _TV_EVENTS.claim(key, item, ticker=ticker, now=now):
-        return jsonify({"ok": True, "duplicate": True, "kind": item.kind, **summary})
+    try:
+        claimed = _TV_EVENTS.claim(key, item, ticker=ticker, now=now)
+    except _tv_guard.WebhookStoreUnavailable:
+        return jsonify({"ok": False, "error": "DURABLE_CLAIM_UNAVAILABLE"}), 503
+    if not claimed:
+        try:
+            status = _TV_EVENTS.status(key)
+        except _tv_guard.WebhookStoreUnavailable:
+            return jsonify({"ok": False, "error": "DURABLE_STATUS_UNAVAILABLE"}), 503
+        return jsonify({"ok": status == "DONE", "duplicate": True, "processing_status": status,
+                        "kind": item.kind, **summary}), (200 if status == "DONE" else 409)
     try:
         if item.kind == _tv_guard.MANAGEMENT:
             event = _record_tv_management(payload, item, ticker)
             response = jsonify({"ok": True, "version": VERSION, "kind": item.kind, "event": event, **summary})
         else:
-            response = _process_tv_entry(payload, ticker, item)
+            response = _process_tv_entry(dict(payload, event_key=key), ticker, item)
     except Exception:
-        # Release the claim so TradingView's re-send after this 500 is accepted.
-        _TV_EVENTS.release(key)
+        try:
+            _TV_EVENTS.release(key)
+        except _tv_guard.WebhookStoreUnavailable:
+            pass  # original durable claim still prevents retry
         raise
-    _TV_EVENTS.finish(key)
+    try:
+        _TV_EVENTS.finish(key)
+    except _tv_guard.WebhookStoreUnavailable:
+        return jsonify({"ok": False, "error": "DURABLE_STATUS_UNAVAILABLE"}), 503
     return response
+
+
+@app.route("/api/execution-safety-integrity")
+def execution_safety_integrity():
+    from engine.execution.safety_policy_691050 import SafetyPolicy, LOCK_REASON
+    try:
+        policy = SafetyPolicy.from_env()
+        limits = {"max_trade_debit": str(policy.max_trade_debit),
+                  "max_daily_loss": str(policy.max_daily_loss),
+                  "max_contracts": policy.max_contracts,
+                  "max_open_positions": policy.max_open_positions,
+                  "max_daily_trades": policy.max_daily_trades,
+                  "max_hold_seconds": policy.max_hold_seconds,
+                  "cooldown_seconds": policy.cooldown_seconds}
+    except ValueError:
+        limits = None
+    return jsonify({"version": "69.10.50", "mode": "SHADOW_RESEARCH_ONLY",
+                    "opening_authority": False, "broker_connected_paper_orders": False,
+                    "live_opening_orders": False, "reason": LOCK_REASON,
+                    "risk_policy": limits, "broker_ledger_verified": False,
+                    "ibkr_adapter_verified": False, "automated_exit_watchdog_active": False,
+                    "offline_replay_only": True})
 
 
 @app.route("/api/tv_management_log")
@@ -7204,7 +7226,12 @@ def _process_tv_entry(payload: Dict[str, Any], ticker: str, item: Any):
         "signal_num":     payload.get("signal_num"),
         "bar_time":       payload.get("bar_time"),
         # Underlying risk/management references for manual Power E*TRADE handoff.
-        "stop":            payload.get("stop") or payload.get("sl"),
+        "stop":            payload.get("stop_price") or payload.get("stop") or payload.get("sl"),
+        "event_key":       payload.get("event_key"),
+        "strategy_id":     payload.get("strategy_id"),
+        "execution_authority": False,
+        "broker_mutation": False,
+        "observed_at":     (item.bar_time + dt.timedelta(minutes=5)).isoformat(),
         "target1":         payload.get("target1") or payload.get("tp1"),
         "target2":         payload.get("target2") or payload.get("tp2"),
         "target3":         payload.get("target3") or payload.get("tp3"),
@@ -7267,7 +7294,7 @@ def _process_tv_entry(payload: Dict[str, Any], ticker: str, item: Any):
 
     if assistant.get("alert"):
         send_telegram(
-            f"🚨 APEX ENTER {side}\n"
+            f"APEX OBSERVATION ONLY — {side}\n"
             f"Ticker: {ticker} · Price: {signal.get('price')}\n"
             f"Auction: {signal.get('apex_auction','--')} · ICI: {signal.get('apex_ici','--')}\n"
             f"POC: {signal.get('poc','--')} · Bar: {signal.get('bar_time','--')}\n"
@@ -14625,9 +14652,9 @@ try:
         flow_observed_at = None
         quantdata_snapshot = {}
         try:
-            flow_observed_at = dt.datetime.now(dt.timezone.utc).isoformat()
             quantdata_snapshot = quantdata_flow_snapshot(ASSISTANT_TICKER) or {}
             tape = _fcl_flow_tape([ASSISTANT_TICKER], 0.0)
+            flow_observed_at = tape.get("observed_at") or tape.get("as_of")
             rows = tape.get("rows") or []
             spot = safe_float((lr.get("market_state") or {}).get("price"), None)
             classified = _qd_classify(rows, spot=spot)

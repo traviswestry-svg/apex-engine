@@ -195,6 +195,7 @@ def _observable_facts(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "ticker": row.get("ticker"),
         "time_et": row.get("time_et"),
+        "event_at": row.get("event_at"),
         "contract_type": row.get("contract_type"),
         "strike": row.get("strike"),
         "expiration": row.get("expiration"),

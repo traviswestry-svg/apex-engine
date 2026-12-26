@@ -1,0 +1,280 @@
+//@version=6
+indicator("APEX ES Tick Momentum v1.5.1", shorttitle="APEXES151", overlay=false, max_labels_count=200)
+
+// Standalone research indicator. Use on ES 1T with real-time CME data.
+// Tick-rule pressure is a proxy, not bid/ask aggressor delta.
+// All state changes use confirmed tick bars. No broker integration.
+
+string G = "Momentum model"
+int emaLen = input.int(5, "Bucket EMA length", minval=2, group=G)
+float neutral = input.float(0.12, "Neutral threshold", minval=0.01, maxval=0.8, group=G)
+int min233 = input.int(70, "233T preview minimum", minval=10, maxval=232, group=G)
+int min512 = input.int(150, "512T preview minimum", minval=10, maxval=511, group=G)
+bool countOnly = input.bool(false, "Use tick count instead of volume", group=G)
+int freshSec = input.int(30, "Fast bucket freshness (seconds)", minval=1, group=G)
+string Q = "Ignition qualification"
+int fastN = input.int(64, "Fast rolling ticks", minval=10, maxval=200, group=Q)
+int slowN = input.int(256, "Baseline rolling ticks", minval=201, maxval=1000, group=Q)
+float minVel = input.float(1.20, "Minimum relative tick velocity", minval=0.1, step=0.05, group=Q)
+float minEff = input.float(0.30, "Minimum directional efficiency", minval=0, maxval=1, step=0.05, group=Q)
+float maxExt = input.float(3.0, "Maximum extension from prior range (ES points)", minval=0.25, step=0.25, group=Q)
+float maxCoil = input.float(4.0, "Maximum prior range (ES points)", minval=0.25, step=0.25, group=Q)
+int persist = input.int(8, "Ignition persistence (ticks)", minval=1, maxval=100, group=Q)
+int minScore = input.int(75, "Entry quality threshold", minval=50, maxval=100, group=Q)
+bool allowRev = input.bool(false, "Allow countertrend ignition", group=Q)
+int cooldown = input.int(15, "Cooldown after exit (seconds)", minval=0, group=Q)
+int holdSec = input.int(300, "Maximum signal tracking (seconds)", minval=10, group=Q)
+string S = "Session and display"
+string rth = input.session("0930-1600", "Calculation session", group=S)
+string entrySession = input.session("0935-1130", "Ignition window", group=S)
+bool showDash = input.bool(true, "Show dashboard", group=S)
+bool showRaw = input.bool(false, "Show bucket raw scores", group=S)
+bool showBg = input.bool(true, "Shade strong alignment", group=S)
+
+bool ready = timeframe.period == "1T" and syminfo.type == "futures" and syminfo.root == "ES"
+// Tick-compatible session check using the bar timestamp (not time()).
+f_inSession(string sess, int ts) =>
+    int startMin = int(str.tonumber(str.substring(sess, 0, 2))) * 60 + int(str.tonumber(str.substring(sess, 2, 4)))
+    int endMin = int(str.tonumber(str.substring(sess, 5, 7))) * 60 + int(str.tonumber(str.substring(sess, 7, 9)))
+    int nowMin = hour(ts, "America/New_York") * 60 + minute(ts, "America/New_York")
+    startMin == endMin ? true : startMin < endMin ? nowMin >= startMin and nowMin < endMin : nowMin >= startMin or nowMin < endMin
+
+bool inRth = f_inSession(rth, time)
+bool inEntry = f_inSession(entrySession, time)
+int dateNY = year(time, "America/New_York") * 10000 + month(time, "America/New_York") * 100 + dayofmonth(time, "America/New_York")
+bool newSess = inRth and (bar_index == 0 or not inRth[1] or dateNY != dateNY[1])
+bool run = ready and inRth and barstate.isconfirmed
+float tickDelta = newSess ? 0.0 : nz(ta.change(close))
+float weight = countOnly ? 1.0 : nz(volume, 1.0)
+
+// Four independent bucket accumulators, with live previews.
+type Bucket
+    int target
+    int n = 0
+    float o = na
+    float h = na
+    float l = na
+    float up = 0.0
+    float dn = 0.0
+    float ema = na
+    float raw = 0.0
+    int state = 0
+    int stamp = na
+
+f_state(float x) => x > neutral ? 1 : x < -neutral ? -1 : 0
+f_clamp(float x) => math.max(-1.0, math.min(1.0, x))
+method reset(Bucket b) =>
+    b.n := 0
+    b.o := na
+    b.h := na
+    b.l := na
+    b.up := 0.0
+    b.dn := 0.0
+    b.ema := na
+    b.raw := 0.0
+    b.state := 0
+    b.stamp := na
+method value(Bucket b, float p) =>
+    float rng = math.max(b.h - b.l, syminfo.mintick)
+    float body = f_clamp((p - b.o) / rng)
+    float total = b.up + b.dn
+    float pressure = total > 0 ? (b.up - b.dn) / total : 0.0
+    float trend = na(b.ema) ? 0.0 : f_clamp((p - b.ema) / rng)
+    0.30 * body + 0.35 * pressure + 0.35 * trend
+method update(Bucket b, float p, float delta, float w) =>
+    if b.n == 0
+        b.o := p
+        b.h := p
+        b.l := p
+        b.up := 0.0
+        b.dn := 0.0
+    b.h := math.max(b.h, p)
+    b.l := math.min(b.l, p)
+    b.up += delta > 0 ? w : 0.0
+    b.dn += delta < 0 ? w : 0.0
+    b.n += 1
+    if b.n >= b.target
+        b.raw := b.value(p)
+        b.state := f_state(b.raw)
+        b.ema := na(b.ema) ? p : b.ema + 2.0 / (emaLen + 1.0) * (p - b.ema)
+        b.stamp := time
+        b.n := 0
+method preview(Bucket b, int minimum) =>
+    b.n >= minimum ? b.value(close) : not na(b.stamp) and time - b.stamp <= freshSec * 1000 ? b.raw : 0.0
+
+var Bucket b233 = Bucket.new(233)
+var Bucket b512 = Bucket.new(512)
+var Bucket b1000 = Bucket.new(1000)
+var Bucket b2000 = Bucket.new(2000)
+var int sessionTicks = 0
+var int active = 0
+var int started = na
+var int lastExit = na
+var float anchor = na
+var int bullCount = 0
+var int bearCount = 0
+var bool warned = false
+var bool held = false
+if run
+    if newSess
+        b233.reset()
+        b512.reset()
+        b1000.reset()
+        b2000.reset()
+        sessionTicks := 0
+        active := 0
+        started := na
+        lastExit := na
+        anchor := na
+        bullCount := 0
+        bearCount := 0
+        warned := false
+        held := false
+    sessionTicks += 1
+    b233.update(close, tickDelta, weight)
+    b512.update(close, tickDelta, weight)
+    b1000.update(close, tickDelta, weight)
+    b2000.update(close, tickDelta, weight)
+
+float live233 = b233.preview(min233)
+float live512 = b512.preview(min512)
+int fastState = f_state(live233)
+int entryState = f_state(live512)
+int alignment = b233.state + 2*b512.state + 2*b1000.state + 3*b2000.state
+// Timestamp-based relative bar arrival rate; not exchange message rate.
+float fastSeconds = math.max(0.001, (time - time[fastN]) / 1000.0)
+float slowSeconds = math.max(0.001, (time - time[slowN]) / 1000.0)
+float priorSeconds = math.max(0.001, (time[fastN] - time[2*fastN]) / 1000.0)
+float velocity = (fastN / fastSeconds) / (slowN / slowSeconds)
+float priceSpeed = (close - close[fastN]) / fastSeconds
+float priorSpeed = (close[fastN] - close[2*fastN]) / priorSeconds
+float acceleration = (priceSpeed - priorSpeed) / math.max(0.001, (fastSeconds + priorSeconds)/2)
+float travel = math.sum(math.abs(tickDelta), fastN)
+float efficiency = travel > 0 ? math.min(1.0, math.abs(close-close[fastN])/travel) : 0.0
+// Reference range ends BEFORE the fast impulse window; no future data.
+float priorHigh = ta.highest(high, fastN)[fastN]
+float priorLow = ta.lowest(low, fastN)[fastN]
+float coil = priorHigh - priorLow
+float extUp = close - priorHigh
+float extDn = priorLow - close
+bool warm = sessionTicks > math.max(slowN, 2*fastN) and time > time[fastN] and time[fastN] > time[2*fastN]
+bool coilOK = coil <= maxCoil
+bool locationUp = coilOK and extUp >= syminfo.mintick and extUp <= maxExt
+bool locationDn = coilOK and extDn >= syminfo.mintick and extDn <= maxExt
+bool revUp = b2000.state == -1 or b1000.state == -1
+bool revDn = b2000.state == 1 or b1000.state == 1
+// Quality score is heuristic, not a probability or independent feature model.
+f_score(int dir, bool loc) =>
+    int result = (fastState == dir ? 15 : 0) + (entryState == dir ? 15 : 0) + (velocity >= minVel ? 15 : 0) + (priceSpeed*dir > 0 and acceleration*dir > 0 ? 15 : 0) + (efficiency >= minEff ? 15 : 0) + (loc ? 20 : 0) + (b1000.state == dir or b2000.state == dir ? 5 : 0)
+    result
+int bullScore = f_score(1, locationUp)
+int bearScore = f_score(-1, locationDn)
+bool coolOK = na(lastExit) or time-lastExit >= cooldown*1000
+bool eligible = run and warm and inEntry and active == 0 and coolOK
+bool armUp = eligible and coilOK and fastState == 1 and extUp >= -maxExt and extUp <= maxExt and (allowRev or not revUp)
+bool armDn = eligible and coilOK and fastState == -1 and extDn >= -maxExt and extDn <= maxExt and (allowRev or not revDn)
+bool qualUp = armUp and entryState == 1 and locationUp and velocity >= minVel and efficiency >= minEff and priceSpeed > 0 and acceleration > 0 and bullScore >= minScore
+bool qualDn = armDn and entryState == -1 and locationDn and velocity >= minVel and efficiency >= minEff and priceSpeed < 0 and acceleration < 0 and bearScore >= minScore
+bool ignUp = false
+bool ignDn = false
+bool decUp = false
+bool decDn = false
+bool exitUp = false
+bool exitDn = false
+bool holdUp = false
+bool holdDn = false
+bool reversal = false
+if run
+    bullCount := qualUp ? bullCount+1 : 0
+    bearCount := qualDn ? bearCount+1 : 0
+    if active == 0
+        if bullCount >= persist or bearCount >= persist
+            active := bullCount >= persist ? 1 : -1
+            started := time
+            anchor := active == 1 ? priorHigh : priorLow
+            ignUp := active == 1
+            ignDn := active == -1
+            reversal := active == 1 ? revUp : revDn
+            warned := false
+            held := false
+            bullCount := 0
+            bearCount := 0
+    else
+        bool invalid = (active == 1 ? close < anchor or (fastState == -1 and entryState == -1) : close > anchor or (fastState == 1 and entryState == 1)) or time-started >= holdSec*1000
+        bool weakening = fastState != active or acceleration*active < 0 and priceSpeed*active <= 0
+        bool strong = alignment*active >= 7
+        if invalid
+            exitUp := active == 1
+            exitDn := active == -1
+            active := 0
+            lastExit := time
+            anchor := na
+            warned := false
+            held := false
+        else
+            if weakening and not warned
+                decUp := active == 1
+                decDn := active == -1
+                warned := true
+            if not weakening
+                warned := false
+            if strong and not held
+                holdUp := active == 1
+                holdDn := active == -1
+                held := true
+if ready and barstate.isconfirmed and not inRth and active != 0
+    exitUp := active == 1
+    exitDn := active == -1
+    active := 0
+    lastExit := time
+    anchor := na
+
+hline(0, "Neutral", color=color.gray)
+plot(ready and inRth ? alignment : na, "Closed alignment", style=plot.style_columns, color=alignment > 0 ? color.green : alignment < 0 ? color.red : color.gray)
+plot(showRaw and ready and inRth ? live233*2 : na, "233 live", color=color.aqua)
+plot(showRaw and ready and inRth ? live512*3 : na, "512 live", color=color.blue)
+plot(showRaw and ready and inRth ? b1000.raw*4 : na, "1000 raw", color=color.orange)
+plot(showRaw and ready and inRth ? b2000.raw*5 : na, "2000 raw", color=color.purple)
+bgcolor(showBg and ready and inRth ? alignment >= 7 ? color.new(color.green,90) : alignment <= -7 ? color.new(color.red,90) : na : na)
+plotshape(armUp and not armUp[1], "ARM calls", shape.circle, location.bottom, color.aqua, size=size.tiny, text="ARM+")
+plotshape(armDn and not armDn[1], "ARM puts", shape.circle, location.top, color.orange, size=size.tiny, text="ARM-")
+plotshape(ignUp and not reversal, "IGN calls", shape.diamond, location.bottom, color.aqua, size=size.small, text="IGN+")
+plotshape(ignDn and not reversal, "IGN puts", shape.diamond, location.top, color.orange, size=size.small, text="IGN-")
+plotshape(ignUp and reversal, "Reversal calls", shape.diamond, location.bottom, color.purple, size=size.small, text="REV+")
+plotshape(ignDn and reversal, "Reversal puts", shape.diamond, location.top, color.purple, size=size.small, text="REV-")
+plotshape(holdUp, "ES calls", shape.triangleup, location.bottom, color.green, size=size.tiny, text="ES+")
+plotshape(holdDn, "ES puts", shape.triangledown, location.top, color.red, size=size.tiny, text="ES-")
+plotshape(decUp, "DEC calls", shape.circle, location.top, color.yellow, size=size.tiny, text="DEC+")
+plotshape(decDn, "DEC puts", shape.circle, location.bottom, color.yellow, size=size.tiny, text="DEC-")
+plotshape(exitUp, "XIT calls", shape.xcross, location.top, color.red, size=size.small, text="XIT+")
+plotshape(exitDn, "XIT puts", shape.xcross, location.bottom, color.red, size=size.small, text="XIT-")
+
+f_text(int s) => s == 1 ? "BULL" : s == -1 ? "BEAR" : "NEUTRAL"
+f_color(int s) => s == 1 ? color.green : s == -1 ? color.red : color.gray
+var table dash = table.new(position.top_right, 3, 12, border_width=1)
+f_row(int r, string name, string state, string val, color bg) =>
+    table.cell(dash,0,r,name,text_color=color.white,bgcolor=color.black)
+    table.cell(dash,1,r,state,text_color=color.white,bgcolor=bg)
+    table.cell(dash,2,r,val,text_color=color.white,bgcolor=color.black)
+if showDash and barstate.islast
+    f_row(0,"APEX ES 1.5","STATE","VALUE",color.black)
+    f_row(1,"233 FAST",f_text(fastState),str.tostring(b233.n)+"/233",f_color(fastState))
+    f_row(2,"512 ENTRY",f_text(entryState),str.tostring(b512.n)+"/512",f_color(entryState))
+    f_row(3,"1000 STRUCT",f_text(b1000.state),str.tostring(b1000.n)+"/1000",f_color(b1000.state))
+    f_row(4,"2000 TREND",f_text(b2000.state),str.tostring(b2000.n)+"/2000",f_color(b2000.state))
+    f_row(5,"TICK RATE",velocity>=minVel?"FAST":"NORMAL",str.tostring(velocity,"#.00")+"x",velocity>=minVel?color.teal:color.gray)
+    f_row(6,"ACCELERATION",f_text(acceleration>0?1:acceleration<0?-1:0),str.tostring(acceleration,"#.000"),f_color(acceleration>0?1:acceleration<0?-1:0))
+    f_row(7,"EFFICIENCY",efficiency>=minEff?"PASS":"CHOP",str.tostring(efficiency,"#.00"),efficiency>=minEff?color.teal:color.gray)
+    f_row(8,"LOCATION",locationUp?"BULL":locationDn?"BEAR":"WAIT",str.tostring(math.max(extUp,extDn),"#.00"),locationUp?color.green:locationDn?color.red:color.gray)
+    f_row(9,"QUALITY","BULL / BEAR",str.tostring(bullScore)+" / "+str.tostring(bearScore),color.gray)
+    string status = not ready?"USE ES 1T":not inRth?"OFF SESSION":not warm?"WARMUP":active!=0? (warned?"DECEL":active==1?"TRACK CALLS":"TRACK PUTS"):not inEntry?"ENTRY CLOSED":armUp?"ARM+":armDn?"ARM-":"WAIT"
+    f_row(10,"SIGNAL",status,str.tostring(alignment)+"/8",f_color(active))
+    f_row(11,"PERSISTENCE",str.tostring(bullCount)+" / "+str.tostring(bearCount),str.tostring(persist),color.gray)
+
+// Alert declarations are provided for platforms/chart types supporting them.
+alertcondition(ignUp,"APEX IGN+","ES bullish ignition")
+alertcondition(ignDn,"APEX IGN-","ES bearish ignition")
+alertcondition(decUp,"APEX DEC+","ES bullish deceleration")
+alertcondition(decDn,"APEX DEC-","ES bearish deceleration")
+alertcondition(exitUp,"APEX XIT+","ES bullish signal invalidated")
+alertcondition(exitDn,"APEX XIT-","ES bearish signal invalidated")

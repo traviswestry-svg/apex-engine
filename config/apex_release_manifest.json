@@ -1,12 +1,12 @@
 {
-  "apex_version": "69.10.48",
-  "build_name": "Live Evidence Schema Alignment Closure",
+  "apex_version": "69.10.50",
+  "build_name": "Execution Safety & Point-in-Time Integrity Closure",
   "release_series": "APEX 69",
   "application_entrypoint": "wsgi.py",
   "canonical_app": "app.py",
   "canonical_release_source": "config/apex_release_manifest.json",
   "database_schema_version": "8",
-  "released_at": "2026-10-20",
+  "released_at": "2026-12-26",
   "guardrails": {
     "universal_trigger_observatory": true,
     "captures_all_genuine_trade_triggers": true,
@@ -695,7 +695,14 @@
     "forecast_diagnostics_no_scoring_change": true,
     "forecast_diagnostics_no_execution_authority": true,
     "paper_gateway_operator_approval_required": true,
-    "paper_gateway_default_disabled": true
+    "paper_gateway_default_disabled": true,
+    "opening_authority_quarantined": true,
+    "broker_connected_paper_orders_enabled": false,
+    "live_order_routing_enabled": false,
+    "paper_economic_labels_require_contract_identity": true,
+    "legacy_synthetic_learning_quarantined": true,
+    "ibkr_adapter_certified": false,
+    "automatic_promotion": false
   },
   "legacy_identity": {
     "application_version": "25.1.1_DECISION_QUALITY",
@@ -703,7 +710,7 @@
     "build": "11.0.1"
   },
   "semantic_version": "69.10.48",
-  "application_version": "69.10.48",
+  "application_version": "69.10.50",
   "storage_retention_guardrails": {
     "automatic_delete": false,
     "automatic_vacuum": false,

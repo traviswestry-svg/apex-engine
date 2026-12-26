@@ -32,7 +32,7 @@ tp1ATR = input.float(1.0, "TP1 ATR", step=0.05, group=g3)
 tp2ATR = input.float(1.75, "TP2 ATR", step=0.05, group=g3)
 tp3ATR = input.float(2.5, "TP3 ATR", step=0.05, group=g3)
 trailATR = input.float(0.8, "Trailing Stop ATR after TP1", step=0.05, group=g3)
-maxAdds = input.int(1, "Maximum Adds Per Trade", minval=0, maxval=3, group=g3)
+maxAdds = 0  // 69.10.50: observational only; additions disabled
 
 g4 = "Filters"
 requireTrend = input.bool(true, "Require EMA Trend Stack", group=g4)
@@ -54,12 +54,12 @@ showTable = input.bool(true, "Show Status Table", group=g6)
 
 // SESSION
 inRTH = not na(time(timeframe.period, rth, "America/New_York"))
-newRTH = inRTH and not inRTH[1]
-etMinutes = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
+newRTH = inRTH and (not inRTH[1] or time_tradingday != time_tradingday[1])
+etMinutes = hour(time_close, "America/New_York") * 60 + minute(time_close, "America/New_York")
 entryStart = entryStartHour * 60 + entryStartMinute
 entryEnd = lastEntryHour * 60 + lastEntryMinute
 forceExitAt = forceExitHour * 60 + forceExitMinute
-entryWindow = inRTH and etMinutes >= entryStart and etMinutes <= entryEnd
+entryWindow = inRTH and etMinutes >= entryStart and etMinutes < entryEnd
 forceExitNow = inRTH and etMinutes >= forceExitAt
 
 // OPENING RANGE
@@ -105,8 +105,8 @@ bullMomentum = close > open and close > high[1]
 bearMomentum = close < open and close < low[1]
 volumeOK = relVol >= minRelVol
 
-htfFast = request.security(syminfo.tickerid, "15", ta.ema(close, fastLen))
-htfSlow = request.security(syminfo.tickerid, "15", ta.ema(close, slowLen))
+htfFast = request.security(syminfo.tickerid, "15", ta.ema(close, fastLen)[1], lookahead=barmerge.lookahead_on)
+htfSlow = request.security(syminfo.tickerid, "15", ta.ema(close, slowLen)[1], lookahead=barmerge.lookahead_on)
 htfBull = htfFast > htfSlow
 htfBear = htfFast < htfSlow
 
@@ -171,8 +171,8 @@ cooldownOK = na(lastEntryBar) or bar_index - lastEntryBar > cooldownBars
 tradeLimitOK = maxTrades == 0 or tradesToday < maxTrades
 freshCall = entryWindow and callFilters and callScore >= minEntryScore
 freshPut = entryWindow and putFilters and putScore >= minEntryScore
-enterCall = barstate.isconfirmed and pos == 0 and freshCall and not freshCall[1] and cooldownOK and tradeLimitOK
-enterPut = barstate.isconfirmed and pos == 0 and freshPut and not freshPut[1] and cooldownOK and tradeLimitOK
+enterCall = barstate.isconfirmed and pos == 0 and freshCall and not freshPut and not freshCall[1] and cooldownOK and tradeLimitOK
+enterPut = barstate.isconfirmed and pos == 0 and freshPut and not freshCall and not freshPut[1] and cooldownOK and tradeLimitOK
 
 payload(action, side, score, reason) =>
     string p = "{"
@@ -192,7 +192,7 @@ payload(action, side, score, reason) =>
     p += ',"tp1":' + str.tostring(nz(tp1, 0), "#.00")
     p += ',"tp2":' + str.tostring(nz(tp2, 0), "#.00")
     p += ',"tp3":' + str.tostring(nz(tp3, 0), "#.00")
-    p += ',"bar_time":"' + str.format_time(time, "yyyy-MM-dd HH:mm:ss", "America/New_York") + '"'
+    p += ',"bar_time":"' + str.tostring(time) + '"'
     p += "}"
     p
 
@@ -206,7 +206,7 @@ if enterCall
     tp1 := close + atrValue * tp1ATR
     tp2 := close + atrValue * tp2ATR
     tp3 := close + atrValue * tp3ATR
-    bestPrice := high
+    bestPrice := close
     entryBar := bar_index
     lastEntryBar := bar_index
     tradesToday += 1
@@ -225,7 +225,7 @@ if enterPut
     tp1 := close - atrValue * tp1ATR
     tp2 := close - atrValue * tp2ATR
     tp3 := close - atrValue * tp3ATR
-    bestPrice := low
+    bestPrice := close
     entryBar := bar_index
     lastEntryBar := bar_index
     tradesToday += 1
@@ -237,96 +237,23 @@ if enterPut
     directive := "ENTER_PUT"
     send("ENTER_PUT", "PUT", putScore, "ENTRY_SETUP_CONFIRMED")
 
-if pos == 1 and bar_index > entryBar
-    bestPrice := math.max(nz(bestPrice, high), high)
-    profitATR = atrValue > 0 ? (close - entryPrice) / atrValue : 0.0
-    addSignal = barstate.isconfirmed and adds < maxAdds and low <= emaFast and close > emaFast and callFilters and callScore >= minAddScore and bar_index > entryBar
-    if addSignal
-        adds += 1
-        directive := "ADD_CALL"
-        eventAdd := true
-        eventSide := "CALL"
-        send("ADD", "CALL", callScore, "CONTROLLED_PULLBACK_ADD")
-    if not beSent and profitATR >= breakevenATR
-        beSent := true
-        stopPrice := entryPrice
-        directive := "MOVE_STOP_BREAKEVEN"
-        eventBE := true
-        eventSide := "CALL"
-        send("MOVE_STOP_BREAKEVEN", "CALL", callScore, "PROFIT_THRESHOLD")
-    if not tp1Sent and high >= tp1
-        tp1Sent := true
-        directive := "TAKE_PROFIT_1"
-        eventTP1 := true
-        eventSide := "CALL"
-        send("TAKE_PROFIT_1", "CALL", callScore, "TP1_REACHED")
-    if not tp2Sent and high >= tp2
-        tp2Sent := true
-        directive := "TAKE_PROFIT_2"
-        eventTP2 := true
-        eventSide := "CALL"
-        send("TAKE_PROFIT_2", "CALL", callScore, "TP2_REACHED")
-    if not tp3Sent and high >= tp3
-        tp3Sent := true
-        directive := "TAKE_PROFIT_3"
-        eventTP3 := true
-        eventSide := "CALL"
-        send("TAKE_PROFIT_3", "CALL", callScore, "TP3_REACHED")
-    if tp1Sent
-        stopPrice := math.max(stopPrice, bestPrice - atrValue * trailATR)
-    exitNow = barstate.isconfirmed and (low <= stopPrice or (close < emaSlow and close < vwapValue) or forceExitNow or tp3Sent)
-    if exitNow
-        reason = forceExitNow ? "TIME_EXIT" : tp3Sent ? "FINAL_TARGET" : low <= stopPrice ? "STOP_HIT" : "TREND_INVALIDATED"
-        directive := "EXIT_CALL"
+// 69.10.50: underlying-only observation. Prior stop wins ambiguous bars.
+// No adds, no retrospective trailing stop, one management message per bar.
+// A five-minute chart can observe at most one complete holding bar.
+if barstate.isconfirmed and pos != 0 and bar_index > entryBar
+    isCall = pos == 1
+    side = isCall ? "CALL" : "PUT"
+    score = isCall ? callScore : putScore
+    hitStop = isCall ? low <= stopPrice : high >= stopPrice
+    hitFinal = isCall ? high >= tp3 : low <= tp3
+    trendInvalid = isCall ? (close < emaSlow and close < vwapValue) : (close > emaSlow and close > vwapValue)
+    timeDue = forceExitNow or bar_index - entryBar >= 1
+    if hitStop or hitFinal or timeDue or trendInvalid
+        reason = hitStop ? "STOP_HIT" : hitFinal ? "FINAL_TARGET" : timeDue ? "TIME_EXIT" : "TREND_INVALIDATED"
+        directive := isCall ? "EXIT_CALL" : "EXIT_PUT"
         eventExit := true
-        eventSide := "CALL"
-        send("EXIT", "CALL", callScore, reason)
-        pos := 0
-
-if pos == -1 and bar_index > entryBar
-    bestPrice := math.min(nz(bestPrice, low), low)
-    profitATR = atrValue > 0 ? (entryPrice - close) / atrValue : 0.0
-    addSignal = barstate.isconfirmed and adds < maxAdds and high >= emaFast and close < emaFast and putFilters and putScore >= minAddScore and bar_index > entryBar
-    if addSignal
-        adds += 1
-        directive := "ADD_PUT"
-        eventAdd := true
-        eventSide := "PUT"
-        send("ADD", "PUT", putScore, "CONTROLLED_PULLBACK_ADD")
-    if not beSent and profitATR >= breakevenATR
-        beSent := true
-        stopPrice := entryPrice
-        directive := "MOVE_STOP_BREAKEVEN"
-        eventBE := true
-        eventSide := "PUT"
-        send("MOVE_STOP_BREAKEVEN", "PUT", putScore, "PROFIT_THRESHOLD")
-    if not tp1Sent and low <= tp1
-        tp1Sent := true
-        directive := "TAKE_PROFIT_1"
-        eventTP1 := true
-        eventSide := "PUT"
-        send("TAKE_PROFIT_1", "PUT", putScore, "TP1_REACHED")
-    if not tp2Sent and low <= tp2
-        tp2Sent := true
-        directive := "TAKE_PROFIT_2"
-        eventTP2 := true
-        eventSide := "PUT"
-        send("TAKE_PROFIT_2", "PUT", putScore, "TP2_REACHED")
-    if not tp3Sent and low <= tp3
-        tp3Sent := true
-        directive := "TAKE_PROFIT_3"
-        eventTP3 := true
-        eventSide := "PUT"
-        send("TAKE_PROFIT_3", "PUT", putScore, "TP3_REACHED")
-    if tp1Sent
-        stopPrice := math.min(stopPrice, bestPrice + atrValue * trailATR)
-    exitNow = barstate.isconfirmed and (high >= stopPrice or (close > emaSlow and close > vwapValue) or forceExitNow or tp3Sent)
-    if exitNow
-        reason = forceExitNow ? "TIME_EXIT" : tp3Sent ? "FINAL_TARGET" : high >= stopPrice ? "STOP_HIT" : "TREND_INVALIDATED"
-        directive := "EXIT_PUT"
-        eventExit := true
-        eventSide := "PUT"
-        send("EXIT", "PUT", putScore, reason)
+        eventSide := side
+        send("EXIT", side, score, reason)
         pos := 0
 
 plot(emaFast, "Fast EMA")

@@ -38,18 +38,24 @@ def opening_range_evidence(levels, *, now_et=None, target_session_date=None):
         if kind is None and isinstance(level, dict):
             kind = level.get('kind')
         price = getattr(level, 'price', None) if not isinstance(level, dict) else level.get('price')
-        if kind and _num(price) is not None:
-            found[kind] = _num(price)
+        if not isinstance(level, dict):
+            continue  # no source-session and event-time evidence
+        from engine.point_in_time_691050 import timestamp
+        observed = timestamp(level.get('observed_at'))
+        if (kind and _num(price) is not None and observed is not None
+                and level.get('session_date') == target_session_date == now.date().isoformat()
+                and observed.astimezone(ET).date() == now.date() and observed <= now):
+            found[kind] = (_num(price), observed.astimezone(ET).time())
     rows = {}
     for name, (hi, lo, cutoff) in OPENING.items():
-        ready = hi in found and lo in found and found[hi] >= found[lo]
+        ready = same_day and now.time() >= cutoff and hi in found and lo in found and found[hi][0] >= found[lo][0] and found[hi][1] >= cutoff and found[lo][1] >= cutoff
         if ready:
             state = 'OBSERVED'
         elif not same_day or now.time() < cutoff:
             state = 'NOT_YET_DUE_OR_DIFFERENT_SESSION'
         else:
             state = 'MISSING_AFTER_WINDOW'
-        rows[name] = {'state': state, 'high': found.get(hi), 'low': found.get(lo),
+        rows[name] = {'state': state, 'high': found[hi][0] if ready else None, 'low': found[lo][0] if ready else None,
                       'window_end_et': cutoff.isoformat(), 'source': 'daily_key_levels'}
     return {'authority': 'OBSERVATIONAL_ONLY', 'as_of_et': now.isoformat(),
             'target_session_date': target_session_date, 'windows': rows}

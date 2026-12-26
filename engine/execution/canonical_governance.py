@@ -19,6 +19,7 @@ testable in isolation from the broker path.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -55,18 +56,19 @@ def _parse_epoch(value: Any) -> Optional[float]:
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        return float(value) if not isinstance(value, bool) and math.isfinite(value) else None
     s = str(value).strip()
     if not s:
         return None
     try:
-        return float(s)
+        n = float(s)
+        return n if math.isfinite(n) else None
     except ValueError:
         pass
     try:
         d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
         if d.tzinfo is None:
-            d = d.replace(tzinfo=dt.timezone.utc)
+            return None
         return d.timestamp()
     except Exception:
         return None
@@ -169,9 +171,9 @@ def evaluate_open_risk(snapshot: Optional[Mapping[str, Any]], *, proposed_side: 
             "detail": "Canonical decision has no verifiable timestamp; treated as stale for opening risk.",
         })
     else:
-        age = max(0.0, float(now_epoch) - ts)
+        age = float(now_epoch) - ts
         res.age_seconds = round(age, 1)
-        if age > float(max_age_seconds):
+        if not math.isfinite(age) or not math.isfinite(float(max_age_seconds)) or age < 0 or age > float(max_age_seconds):
             res.allow = False
             res.blockers.append({
                 "code": CANONICAL_DECISION_STALE,

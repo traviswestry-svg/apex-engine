@@ -5,6 +5,8 @@ an already-existing SPX thesis; it never originates direction, submits an
 order, changes a broker, or promotes research into production authority.
 """
 from __future__ import annotations
+from engine.canonical_market_calendar import rth_open
+from engine.execution.safety_policy_691050 import SafetyPolicy
 
 import datetime as dt
 import math
@@ -12,7 +14,7 @@ import os
 from typing import Any, Dict, Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
-VERSION = "69.10.48.2"
+VERSION = "69.10.50"
 SCHEMA_VERSION = "apex.quantdata_confirmation_risk_policy.v3"
 EASTERN = ZoneInfo("America/New_York")
 
@@ -41,7 +43,7 @@ def _optional_f(value: Any) -> Optional[float]:
 
 def _optional_i(value: Any) -> Optional[int]:
     parsed = _optional_f(value)
-    return None if parsed is None else int(parsed)
+    return None if parsed is None or not parsed.is_integer() else int(parsed)
 
 
 def _json_safe(value: Any) -> Any:
@@ -65,22 +67,26 @@ def _envi(name: str, default: int) -> int:
 
 def canonical_policy() -> Dict[str, Any]:
     """One bounded policy contract shared by confirmation and execution guard."""
+    try:
+        limits = SafetyPolicy.from_env()
+    except ValueError:
+        limits = None
     return _json_safe({
         "version": VERSION,
         "entry_window_start_et": os.getenv("TRADE_ENTRY_START_ET", "09:35"),
         "entry_window_end_et": os.getenv("TRADE_NO_NEW_AFTER_ET", "11:30"),
         "entry_window_end_exclusive": True,
-        "max_risk_per_trade": _envf("TRADE_MAX_RISK_PER_TRADE", 2000.0),
-        "max_daily_loss": _envf("TRADE_MAX_DAILY_LOSS", 1000.0),
-        "max_trades_per_day": _envi("TRADE_MAX_TRADES_PER_DAY", 3),
-        "cooldown_seconds": _envi("TRADE_COOLDOWN_SEC", 900),
-        "max_hold_seconds": _envi("TRADE_MAX_HOLD_SEC", 300),
+        "max_risk_per_trade": float(limits.max_trade_debit) if limits else 0.0,
+        "max_daily_loss": float(limits.max_daily_loss) if limits else 0.0,
+        "max_trades_per_day": limits.max_daily_trades if limits else 0,
+        "cooldown_seconds": limits.cooldown_seconds if limits else 86400,
+        "max_hold_seconds": limits.max_hold_seconds if limits else 0,
         "poll_interval_seconds": _envi("QUANTDATA_POLL_INTERVAL_SEC", 30),
         "min_cluster_prints": _envi("QUANTDATA_MIN_CLUSTER_PRINTS", 3),
         "min_distinct_strikes": _envi("QUANTDATA_MIN_DISTINCT_STRIKES", 2),
         "max_cluster_duration_seconds": _envi("QUANTDATA_MAX_CLUSTER_DURATION_SEC", 300),
         "max_strike_span_points": _envf("QUANTDATA_MAX_STRIKE_SPAN_POINTS", 20.0),
-        "max_evidence_age_seconds": _envi("QUANTDATA_MAX_EVIDENCE_AGE_SEC", 90),
+        "max_evidence_age_seconds": max(0, min(90, _envi("QUANTDATA_MAX_EVIDENCE_AGE_SEC", 90))),
     })
 
 
@@ -103,18 +109,18 @@ def _when(value: Any) -> Optional[dt.datetime]:
             return None
     else:
         return None
-    return result.replace(tzinfo=dt.timezone.utc) if result.tzinfo is None else result
+    return None if result.tzinfo is None else result
 
 
 def _fresh(record: Mapping[str, Any], now: dt.datetime, maximum: int) -> bool:
     explicit = record.get("fresh")
     if explicit is False or str(record.get("status", "")).upper() in {"STALE", "UNAVAILABLE", "ERROR", "UNKNOWN"}:
         return False
-    stamp = next((record.get(k) for k in ("observed_at", "timestamp", "as_of", "received_at") if record.get(k)), None)
+    stamp = next((record.get(k) for k in ("observed_at", "timestamp", "as_of") if record.get(k)), None)
     parsed = _when(stamp)
     if parsed is None:
-        return explicit is True
-    return -5 <= (now.astimezone(dt.timezone.utc) - parsed.astimezone(dt.timezone.utc)).total_seconds() <= maximum
+        return False
+    return 0 <= (now.astimezone(dt.timezone.utc) - parsed.astimezone(dt.timezone.utc)).total_seconds() <= maximum
 
 
 def _gate(name: str, passed: Optional[bool], reason: str,
@@ -125,10 +131,13 @@ def _gate(name: str, passed: Optional[bool], reason: str,
             "reason": reason, "evidence": evidence or {}}
 
 
-def _cluster_evidence(clusters: Iterable[Mapping[str, Any]], direction: str, policy: Mapping[str, Any]) -> Dict[str, Any]:
+def _cluster_evidence(clusters: Iterable[Mapping[str, Any]], direction: str, policy: Mapping[str, Any], now: dt.datetime) -> Dict[str, Any]:
     best: Dict[str, Any] = {}
     for cluster in clusters or ():
         if _direction(cluster.get("direction") or cluster.get("directional_interpretation") or cluster.get("bias")) != direction:
+            continue
+        evidence = cluster.get("post_cluster_confirmation") or {}
+        if not _fresh(evidence, now, policy["max_evidence_age_seconds"]):
             continue
         strikes = cluster.get("strikes") or []
         # The canonical flow-cluster schema publishes [low, high].  Earlier
@@ -196,14 +205,14 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     diagnostics = context.get("input_diagnostics") if isinstance(context.get("input_diagnostics"), Mapping) else {}
     direction_diag = diagnostics.get("direction") if isinstance(diagnostics.get("direction"), Mapping) else {}
     direction_age = _optional_f(direction_diag.get("age_seconds"))
-    direction_fresh = not direction_diag or (direction_diag.get("available") is True and
-        direction_age is not None and direction_age <= policy["max_evidence_age_seconds"])
+    direction_fresh = bool(direction_diag) and (direction_diag.get("available") is True and
+        direction_age is not None and 0 <= direction_age <= policy["max_evidence_age_seconds"])
     gates = []
 
     start_h, start_m = map(int, str(policy["entry_window_start_et"]).split(":"))
     end_h, end_m = map(int, str(policy["entry_window_end_et"]).split(":"))
     minute = now.hour * 60 + now.minute
-    in_window = start_h * 60 + start_m <= minute < end_h * 60 + end_m
+    in_window = rth_open(now) and 9*60+35 <= minute < 11*60+30 and start_h * 60 + start_m <= minute < end_h * 60 + end_m
     gates.append(_gate("time_of_day", in_window,
                        "SPX opens at 09:30 ET; APEX entries begin at 09:35 after a five-minute warm-up and end at 11:30 ET.",
                        {"observed_at_et": now.isoformat(), "spx_market_open_et": "09:30",
@@ -220,7 +229,7 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
                        {"direction": direction, "source": direction_diag.get("source"),
                         "age_seconds": direction_age}))
 
-    cluster = _cluster_evidence(context.get("flow_clusters") or [], direction or "", policy)
+    cluster = _cluster_evidence(context.get("flow_clusters") or [], direction or "", policy, now)
     flow_ok = bool(cluster and cluster.get("prints", 0) >= policy["min_cluster_prints"] and
                    cluster.get("distinct_strikes", 0) >= policy["min_distinct_strikes"] and
                    cluster.get("strike_span_points", 0) <= policy["max_strike_span_points"] and
@@ -267,11 +276,18 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     if risk_diag and (risk_diag.get("available") is not True or risk_age is None or
                       risk_age > policy["max_evidence_age_seconds"]):
         unavailable.append("RISK_SESSION_STALE")
-    risk_ok = (not unavailable and proposed <= policy["max_risk_per_trade"] and
-               daily_pnl > -abs(policy["max_daily_loss"]) and
-               trades < policy["max_trades_per_day"] and cooldown_ok)
+    if risk.get("broker_verified") is not True or not risk_diag:
+        unavailable.append("BROKER_LEDGER_UNVERIFIED")
+    try:
+        unavailable.extend(SafetyPolicy.from_env().budget(
+            proposed=proposed, daily_realized_pnl=daily_pnl,
+            reserved_exposure=risk.get("reserved_exposure"), trades_today=risk.get("trades_today"),
+            open_positions=risk.get("open_positions")))
+    except ValueError:
+        unavailable.append("INVALID_POLICY")
+    risk_ok = not unavailable and cooldown_ok
     gates.append(market_gate("risk_policy", risk_ok,
-                       "Risk must remain within $2,000/trade, $1,000 daily loss, three trades/day, and 15-minute cooldown.",
+                       "Risk must remain within $1,500/trade, $1,000 daily loss, three trades/day, and 15-minute cooldown.",
                        {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl,
                         "trades_today": trades, "last_trade_at": risk.get("last_trade_at"),
                         "cooldown_clear": cooldown_ok, "unavailable_reasons": unavailable}))

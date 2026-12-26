@@ -60,7 +60,7 @@ def _load_release_manifest() -> Dict[str, Any]:
     except (OSError, ValueError, TypeError):
         payload = {}
 
-    version = (os.getenv("APEX_VERSION") or payload.get("apex_version") or "48.1.0").strip()
+    version = (payload.get("apex_version") or "48.1.0").strip()  # environment cannot mislabel the audited source
     payload["apex_version"] = version
     payload.setdefault("build_name", "Canonical Version Unification")
     payload.setdefault("canonical_release_source", "config/apex_release_manifest.json")

@@ -1,6 +1,16 @@
 schema_version: apex.capability_registry.v1
-apex_version: 69.10.48
+apex_version: 69.10.50
 capabilities:
+  execution_safety_point_in_time_integrity_closure:
+    description: "Opening-authority quarantine, durable webhook claims, event-time gates, isolated directional labels, and offline exact-contract quote replay."
+    status: shadow_research_only
+    version: "69.10.50"
+    canonical_modules: [engine.execution.safety_policy_691050, engine.point_in_time_691050, engine.execution.point_in_time_replay_691050, engine.tv_webhook_guard]
+    decision_authority: none
+    execution_authority: none
+    automatic_order_submission: false
+    broker_mutation: false
+    production_effect: EVIDENCE_INTEGRITY_ONLY
   quantdata_confirmation_and_risk_policy_closure:
     description: "Fail-closed confirmation of an existing SPX thesis using persistent QuantData multi-strike flow, post-flow SPX/ES response, fresh gamma/volatility context, TradingView agreement, and canonical risk limits."
     canonical_modules: [engine.quantdata_runtime_context, engine.quantdata_confirmation_risk_policy, engine.quantdata_confirmation_risk_routes, engine.execution.trade_risk_guard, app]
@@ -15,7 +25,7 @@ capabilities:
     broker_mutation: false
     creates_signals: false
     automatic_order_submission: false
-    guardrails: [spx_market_open_0930, entry_warmup_five_minutes, canonical_strike_range_schema, canonical_source_selection_only, no_missing_value_inference, valid_json_only, outside_entry_window_gates_not_evaluated, existing_direction_required, three_print_minimum, two_distinct_strikes_minimum, post_flow_price_confirmation_required, fresh_gamma_required, ordered_call_put_walls_required, invalid_zero_gamma_not_counted, fresh_volatility_required, tradingview_agreement_required, entry_window_0935_1130_end_exclusive, max_risk_per_trade_2000, max_daily_loss_1000, max_trades_per_day_3, cooldown_seconds_900, max_hold_seconds_300, human_confirmation_required, live_order_routing_disabled, fail_closed]
+    guardrails: [spx_market_open_0930, entry_warmup_five_minutes, canonical_strike_range_schema, canonical_source_selection_only, no_missing_value_inference, valid_json_only, outside_entry_window_gates_not_evaluated, existing_direction_required, three_print_minimum, two_distinct_strikes_minimum, post_flow_price_confirmation_required, fresh_gamma_required, ordered_call_put_walls_required, invalid_zero_gamma_not_counted, fresh_volatility_required, tradingview_agreement_required, entry_window_0935_1130_end_exclusive, max_risk_per_trade_1500, max_daily_loss_1000, max_trades_per_day_3, cooldown_seconds_900, max_hold_seconds_300, human_confirmation_required, live_order_routing_disabled, fail_closed]
   canonical_settlement_identity_decision_gamma_linkage_closure:
     description: "Exact registered feature-sample excursion recovery from later real P/L observations plus decision-time gamma identity propagation from the composition input."
     canonical_modules: [engine.flow_pl_store, engine.flow_pl_pipeline, engine.historical_evidence_lifecycle, app]

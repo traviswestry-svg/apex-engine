@@ -132,6 +132,7 @@ def _order_row(order: Dict[str, Any]) -> Dict[str, Any]:
     } for d in details for leg in _rows(_get(d, "Instrument", default=[]))]
     return {
         "order_id": str(_get(order, "orderId") or ""),
+        "client_order_id": str(_get(order, "clientOrderId") or _get(detail, "clientOrderId") or ""),
         # Anything not known to be finished still counts as able to trade.
         "status": _STATUS.get(raw_status, "WORKING"), "broker_status": raw_status or "MISSING",
         "price_type": str(_get(detail, "priceType") or "").upper(),
@@ -441,6 +442,9 @@ class ETradeAdapter(BrokerInterface):
             "POST", f"/v1/accounts/{self.account_id_key}/orders/preview.json", json_body=body))
 
     def place_order(self, preview_id: str, order_intent: OrderIntent) -> BrokerResult:
+        from engine.execution.safety_policy_691050 import LOCK_REASON
+        if str(order_intent.action).upper() not in {"SELL_CLOSE", "BUY_CLOSE"}:
+            return self._refused(LOCK_REASON)
         if not self.trading_enabled:
             return self._refused("Order placement blocked — ETRADE_ENABLE_TRADING is not true.")
         refusal = self._unusable(order_intent.osi_key)
@@ -481,14 +485,8 @@ class ETradeAdapter(BrokerInterface):
             json_body=self._complex_order_payload(order_intent, True)))
 
     def place_complex_order(self, preview_id: str, order_intent) -> BrokerResult:
-        if not self.trading_enabled:
-            return self._refused("Order placement blocked — ETRADE_ENABLE_TRADING is not true.")
-        refusal = self._unusable(*[leg.osi_key for leg in order_intent.legs])
-        if refusal:
-            return refusal
-        return self._finish_place(self._request(
-            "POST", f"/v1/accounts/{self.account_id_key}/orders/place.json",
-            json_body=self._complex_order_payload(order_intent, False, preview_id=preview_id)))
+        from engine.execution.safety_policy_691050 import LOCK_REASON
+        return self._refused(LOCK_REASON + ":COMPLEX_ORDER")
 
     def cancel_order(self, order_id: str) -> BrokerResult:
         """Ask for a cancel. E*TRADE only acknowledges the request: poll list_orders."""
@@ -513,16 +511,5 @@ class ETradeAdapter(BrokerInterface):
         return r
 
     def place_change_order(self, order_id: str, preview_id: str, change_intent: ChangeIntent) -> BrokerResult:
-        if not self.trading_enabled:
-            return BrokerResult(ok=False, mode=self.mode,
-                                errors=["Change placement blocked — ETRADE_ENABLE_TRADING is not true."])
-        key = self.account_id_key
-        order: Dict[str, Any] = {"priceType": "LIMIT", "orderTerm": "GOOD_FOR_DAY", "marketSession": "REGULAR"}
-        if change_intent.new_limit_price is not None:
-            order["limitPrice"] = change_intent.new_limit_price
-        if change_intent.new_stop_price is not None:
-            order["priceType"] = "STOP"
-            order["stopPrice"] = change_intent.new_stop_price
-        body = {"PlaceOrderRequest": {"orderType": "OPTN", "PreviewIds": [{"previewId": _wire_id(preview_id)}],
-                                      "Order": [order]}}
-        return self._request("PUT", f"/v1/accounts/{key}/orders/{order_id}/change/place.json", json_body=body)
+        from engine.execution.safety_policy_691050 import LOCK_REASON
+        return self._refused(LOCK_REASON + ":ORDER_CHANGE")

@@ -41,6 +41,8 @@ from engine.silent_degradation_observability import record_degradation
 import os
 import sqlite3
 import datetime as dt
+import math
+from engine.point_in_time_691050 import forward_minute_window
 from typing import Any, Dict, List, Optional, Callable, Tuple
 
 
@@ -60,7 +62,7 @@ def _envi(name: str, default: int) -> int:
 
 
 # 0DTE: a real entry signal should prove itself fast. Default 10-minute window.
-SIGNAL_EVAL_WINDOW_MIN = _envi("SIGNAL_EVAL_WINDOW_MIN", 10)
+SIGNAL_EVAL_WINDOW_MIN = 5  # fixed observational horizon
 # Meaningful SPX move thresholds, in points.
 SIGNAL_EVAL_WIN_PTS = _envf("SIGNAL_EVAL_WIN_PTS", 3.0)
 SIGNAL_EVAL_LOSS_PTS = _envf("SIGNAL_EVAL_LOSS_PTS", 3.0)
@@ -146,6 +148,9 @@ def init_signal_eval_db() -> bool:
             c.execute("CREATE INDEX IF NOT EXISTS idx_ps_unscored ON pine_signals(outcome);")
             c.execute("CREATE INDEX IF NOT EXISTS idx_ps_system ON pine_signals(system, received_at);")
             cols = {r[1] for r in c.execute("PRAGMA table_info(pine_signals)").fetchall()}
+            if "event_key" not in cols:
+                c.execute("ALTER TABLE pine_signals ADD COLUMN event_key TEXT")
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_pine_event_key ON pine_signals(event_key)")
             if "learning_synced_at" not in cols:
                 c.execute("ALTER TABLE pine_signals ADD COLUMN learning_synced_at TEXT")
             if "learning_sync_error" not in cols:
@@ -171,8 +176,8 @@ def record_signal(sig: Dict[str, Any]) -> None:
                 """
                 INSERT OR IGNORE INTO pine_signals
                   (received_at, received_at_et, ticker, signal, direction, system,
-                   score, entry_price, apex_ici, apex_decision, apex_auction, poc, vah, val)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   score, entry_price, apex_ici, apex_decision, apex_auction, poc, vah, val, event_key)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     sig.get("received_at"),
@@ -189,6 +194,7 @@ def record_signal(sig: Dict[str, Any]) -> None:
                     _num(sig.get("poc")),
                     _num(sig.get("vah")),
                     _num(sig.get("val")),
+                    sig.get("event_key"),
                 ),
             )
     except Exception as e:  # pragma: no cover
@@ -199,7 +205,8 @@ def _num(x: Any) -> Optional[float]:
     if x is None:
         return None
     try:
-        return float(x)
+        v = float(x)
+        return v if math.isfinite(v) and not isinstance(x, bool) else None
     except (TypeError, ValueError):
         return None
 
@@ -211,7 +218,7 @@ def _parse_iso_utc(s: str) -> Optional[dt.datetime]:
     try:
         d = dt.datetime.fromisoformat(s)
         if d.tzinfo is None:
-            d = d.replace(tzinfo=dt.timezone.utc)
+            return None
         return d.astimezone(dt.timezone.utc)
     except (TypeError, ValueError):
         return None
@@ -301,7 +308,7 @@ def mark_due_signals(
     try:
         with _conn() as c:
             rows = c.execute(
-                "SELECT * FROM pine_signals WHERE outcome IS NULL ORDER BY received_at ASC LIMIT 200"
+                "SELECT * FROM pine_signals WHERE outcome IS NULL AND event_key IS NOT NULL ORDER BY received_at ASC LIMIT 200"
             ).fetchall()
     except Exception as e:  # pragma: no cover
         print(f"signal_evaluator: select failed: {e}", flush=True)
@@ -320,7 +327,7 @@ def mark_due_signals(
             continue  # not old enough yet
         entry = _num(r["entry_price"])
         if entry is None or entry <= 0:
-            _persist_outcome(r["received_at"], "SCRATCH", 0.0, 0.0,
+            _persist_outcome(r["received_at"], "NO_DATA", 0.0, 0.0,
                              "No entry price on signal — cannot score.", on_marked)
             marked += 1
             continue
@@ -334,27 +341,21 @@ def mark_due_signals(
                 bars_cache[ticker] = []
         allbars = bars_cache[ticker]
 
-        start_ms = int(recv.timestamp() * 1000)
-        end_ms = int((recv + window).timestamp() * 1000)
-        fwd = []
-        for b in allbars:
-            t = _num(b.get("t"))
-            if t is not None and start_ms <= t <= end_ms:
-                fwd.append(b)
+        fwd = forward_minute_window(allbars, recv, now_utc)
 
         if not fwd:
             # Bars for that window not available (data gap). Leave unscored so a
             # later pass can retry once Polygon backfills — UNLESS the window is
             # very stale (>1 day), in which case mark NO_DATA to stop retrying.
             if recv < now_utc - dt.timedelta(days=1):
-                _persist_outcome(r["received_at"], "SCRATCH", 0.0, 0.0,
-                                 "No forward bars available for window (stale).", on_marked)
+                _persist_outcome(r["received_at"], "NO_DATA", 0.0, 0.0,
+                                 "No complete forward bars available for window (stale).", on_marked)
                 marked += 1
             continue
 
-        label, mfe, mae = _classify_pathaware(entry, r["signal"], fwd)
-        pnl = mfe if label == "WIN" else (mae if label == "LOSS" else 0.0)
-        notes = (f"MFE {mfe:+.2f} / MAE {mae:+.2f} pts over {SIGNAL_EVAL_WINDOW_MIN}m "
+        label, mfe, mae = _classify_pathaware(float(fwd[0]["o"]), r["signal"], fwd)
+        pnl = None  # underlying direction is not executable option P&L
+        notes = (f"PIT_69.10.50 delayed aligned underlying window; not option P&L. MFE {mfe:+.2f} / MAE {mae:+.2f} pts over {SIGNAL_EVAL_WINDOW_MIN}m "
                  f"(win≥{SIGNAL_EVAL_WIN_PTS}, loss≥{SIGNAL_EVAL_LOSS_PTS}); {len(fwd)} bars.")
         _persist_outcome(r["received_at"], label, mfe, mae, notes, on_marked, pnl=pnl)
         marked += 1
@@ -365,8 +366,7 @@ def mark_due_signals(
 def _persist_outcome(received_at: str, label: str, mfe: float, mae: float,
                      notes: str, on_marked: Optional[Callable[[str, Dict[str, Any]], None]],
                      pnl: Optional[float] = None) -> None:
-    if pnl is None:
-        pnl = mfe if label == "WIN" else (mae if label == "LOSS" else 0.0)
+    pnl = None  # no broker fills, no realized profit
     marked_at = dt.datetime.now(dt.timezone.utc).isoformat()
     try:
         with _conn() as c:
@@ -393,60 +393,13 @@ def _persist_outcome(received_at: str, label: str, mfe: float, mae: float,
 
 
 def sync_completed_to_learning(limit: int = 200) -> Dict[str, int]:
-    """Promote each completed Pine evaluation to Phase 22 exactly once.
-
-    Failures remain unsynced and are retried by the next scanner cycle. The
-    deterministic trade_id plus Phase 22's UNIQUE(trade_id) makes this safe
-    across deploys, restarts, duplicate callbacks, and webhook retries.
-    """
-    _ensure_ready()
-    with _conn() as c:
-        rows = c.execute(
-            """SELECT * FROM pine_signals
-               WHERE outcome IS NOT NULL AND learning_synced_at IS NULL
-               ORDER BY received_at ASC LIMIT ?""", (max(1, min(int(limit), 1000)),)
-        ).fetchall()
-    synced = failed = 0
-    for r in rows:
-        try:
-            from engine.trade_director_institutional_learning import archive_learning_record
-            side = str(r["signal"] or "").upper()
-            direction = "BULLISH" if side == "CALL" else "BEARISH" if side == "PUT" else "UNKNOWN"
-            trade_id = "PINE-" + __import__("hashlib").sha256(str(r["received_at"]).encode()).hexdigest()[:20].upper()
-            context = {
-                "symbol": r["ticker"] or "SPX",
-                "position": {"trade_id": trade_id, "side": direction, "entered_at": r["received_at"]},
-                "decision": {"dominant_direction": direction, "confidence": r["score"] or r["apex_ici"] or 0},
-                "strategy": {"selected_strategy": r["system"] or "PINE_TRIGGER"},
-                "trade_lifecycle": {"lifecycle_id": trade_id, "provenance": [{"engine": "PINE_SIGNAL_EVALUATOR", "value": r["outcome"]}]},
-                "simulation": {"type": "SIMULATED_TRIGGER_TRADE", "broker_filled": False},
-            }
-            pnl = float(r["outcome_pnl"] or 0)
-            archive_learning_record(context, {
-                "trade_id": trade_id, "realized_pnl": pnl,
-                "r_multiple": pnl / max(SIGNAL_EVAL_LOSS_PTS, 0.01),
-                "mfe": r["mfe_pts"], "mae": r["mae_pts"],
-                "duration_minutes": SIGNAL_EVAL_WINDOW_MIN,
-                "closed_at": r["marked_at"], "exit_reason": "AUTO_EVALUATION_WINDOW",
-                "source": "SIMULATED_TRIGGER_TRADE",
-                "notes": r["outcome_notes"],
-            })
-            with _conn() as c:
-                c.execute("UPDATE pine_signals SET learning_synced_at=?, learning_sync_error=NULL WHERE received_at=?",
-                          (dt.datetime.now(dt.timezone.utc).isoformat(), r["received_at"]))
-            synced += 1
-        except Exception as exc:
-            with _conn() as c:
-                c.execute("UPDATE pine_signals SET learning_sync_error=? WHERE received_at=?",
-                          (str(exc)[:500], r["received_at"]))
-            failed += 1
-    return {"eligible": len(rows), "synced": synced, "failed": failed}
+    """Quarantine legacy synthetic P&L and new directional labels from trade learning."""
+    return {"synced": 0, "errors": 0, "quarantined": 1}
 
 
-# ── Reporting ───────────────────────────────────────────────────────────────
 def scorecard(system: Optional[str] = None) -> Dict[str, Any]:
     """Aggregate win/loss stats. Optionally filter to one system (e.g. PINE_APEX_OS_v1)."""
-    q = "SELECT outcome, mfe_pts, mae_pts, apex_ici FROM pine_signals WHERE outcome IS NOT NULL"
+    q = "SELECT outcome, mfe_pts, mae_pts, apex_ici FROM pine_signals WHERE outcome IN ('WIN','LOSS','SCRATCH') AND outcome_notes LIKE 'PIT_69.10.50%'"
     params: List[Any] = []
     if system:
         q += " AND system=?"
@@ -483,6 +436,8 @@ def scorecard(system: Optional[str] = None) -> Dict[str, Any]:
         "mean_ici_winners": round(sum(win_ici) / len(win_ici), 1) if win_ici else None,
         "mean_ici_losers": round(sum(loss_ici) / len(loss_ici), 1) if loss_ici else None,
         "system": system or "ALL",
+        "label_basis": "DELAYED_ALIGNED_UNDERLYING_ONLY",
+        "realized_pnl_available": False,
     }
 
 

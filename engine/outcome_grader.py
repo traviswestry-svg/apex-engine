@@ -1,6 +1,6 @@
 """APEX 47.0.4 — automatic, explicit outcome grading."""
 from __future__ import annotations
-import json, os
+import json, os, math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,19 +48,18 @@ def run_grader(path: str|Path=DEFAULT_DB,horizon_seconds:int=DEFAULT_HORIZON,lim
      c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'EXCLUDED',reason,horizon_seconds,json.dumps({'reason':reason,'gamma_evidence':_decision_time_gamma(r)}))); c.execute("UPDATE decisions SET status='EXCLUDED' WHERE decision_id=?",(did,)); counts['excluded']+=1; continue
     end=(observed.timestamp()+horizon_seconds)
     prices=c.execute("SELECT observed_at,price FROM price_samples WHERE ticker=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at",(r['ticker'],r['observed_at'],datetime.fromtimestamp(end,timezone.utc).isoformat())).fetchall()
-    if not prices:
-     c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'EXCLUDED','MISSING_FORWARD_PRICE',horizon_seconds,json.dumps({'reason':'MISSING_FORWARD_PRICE','gamma_evidence':_decision_time_gamma(r)}))); c.execute("UPDATE decisions SET status='EXCLUDED' WHERE decision_id=?",(did,)); counts['excluded']+=1; continue
-    entry=float(r['entry_price']); vals=[float(x['price']) for x in prices]; final_row=prices[-1]; final=float(final_row['price']); bullish=str(r['direction']).upper()=='BULLISH'; move=(final-entry)*(1 if bullish else -1); mfe=max((p-entry)*(1 if bullish else -1) for p in vals); mae=min((p-entry)*(1 if bullish else -1) for p in vals); won=move>0
+    complete = False
+    try:
+     times = sorted({_dt(x['observed_at']).timestamp() for x in prices if math.isfinite(float(x['price'])) and float(x['price'])>0})
+     complete = bool(len(times)>=3 and times[0]-observed.timestamp()<=30 and 0<=end-times[-1]<=15 and all(b-a<=90 for a,b in zip(times,times[1:])) and len(times)==len(prices))
+    except (ValueError, TypeError, OverflowError): pass
+    if not complete:
+     if age < horizon_seconds + 120: counts['not_matured']+=1; continue
+     c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'EXCLUDED','INCOMPLETE_FORWARD_WINDOW',horizon_seconds,json.dumps({'reason':'INCOMPLETE_FORWARD_WINDOW','gamma_evidence':_decision_time_gamma(r)}))); c.execute("UPDATE decisions SET status='EXCLUDED' WHERE decision_id=?",(did,)); counts['excluded']+=1; continue
+    entry=float(r['entry_price']); vals=[float(x['price']) for x in prices]; final_row=prices[-1]; final=float(final_row['price']); bullish=str(r['direction']).upper()=='BULLISH'; move=(final-entry)*(1 if bullish else -1); mfe=max(0,max((p-entry)*(1 if bullish else -1) for p in vals)); mae=min(0,min((p-entry)*(1 if bullish else -1) for p in vals)); won=move>0
     outcome={'won':won,'direction_correct':won,'entry_price':entry,'forward_price':final,'forward_observed_at':final_row['observed_at'],'directional_move':round(move,4),'mfe':round(mfe,4),'mae':round(mae,4),'horizon_seconds':horizon_seconds,'window_start_at':r['observed_at'],'window_end_at':datetime.fromtimestamp(end,timezone.utc).isoformat(),'price_sample_count':len(prices),'price_query_window_enforced':True,'gamma_evidence':_decision_time_gamma(r)}
     c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'GRADED',None,horizon_seconds,json.dumps(outcome))); c.execute("UPDATE decisions SET status='GRADED' WHERE decision_id=?",(did,)); counts['graded']+=1
-    try:
-     # Observational NO_TRADE thesis grading is diagnostic only. It must never
-     # feed adaptive calibration/promotion as though an executed trade occurred.
-     snap=json.loads(r['snapshot_json'])
-     if not bool(snap.get('observational_only')):
-      from engine.adaptive_learning import record_outcome
-      record_outcome({'ticker':r['ticker'],'direction':r['direction'],'confidence':r['confidence'],'won':won,'realized_return':move,'horizon_seconds':horizon_seconds,'features':snap.get('feature_vector') or {},'metadata':{'decision_id':did,'source':'APEX_47_AUTO_GRADER'}})
-    except Exception: pass
+    # Directional outcome is diagnostic only; do not forward to adaptive trade learning.
    except Exception: counts['errors']+=1
  try:
   from engine.decision_outcome_attribution import grade_pending

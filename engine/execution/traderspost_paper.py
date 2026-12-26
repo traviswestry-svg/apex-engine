@@ -196,24 +196,9 @@ def record_quote(signal_id, role, *, observed_at, bid, ask, quantity, source, db
 
 
 def grade(signal_id, *, db_path=None, fee_per_contract=Decimal('0.00')):
-    with connect(db_path) as db:
-        rows = db.execute('SELECT role, observed_at,bid,ask,qty,source FROM paper_quotes WHERE signal_id=?', (signal_id,)).fetchall()
-    quotes = {r[0]: r for r in rows}
-    if len(quotes) != 2:
-        return {'signal_id': signal_id, 'status': 'PENDING_INDEPENDENT_QUOTES', 'missing': [r for r in ('entry','exit') if r not in quotes]}
-    entry, exit_ = quotes['entry'], quotes['exit']
-    if datetime.fromisoformat(exit_[1].replace('Z','+00:00')) <= datetime.fromisoformat(entry[1].replace('Z','+00:00')):
-        raise ValueError('exit precedes entry')
-    if entry[4] != exit_[4]:
-        raise ValueError('quantity mismatch; partial fills must be reconciled separately')
-    # Conservative long-option gross P&L: pay ask, liquidate at bid.
-    debit = Decimal(entry[3]) * entry[4] * 100
-    credit = Decimal(exit_[2]) * exit_[4] * 100
-    fees = _positive_decimal(fee_per_contract, 'fee') * 2 * entry[4] if fee_per_contract else Decimal(0)
-    return {'signal_id': signal_id, 'status': 'INDEPENDENT_QUOTE_MODEL', 'actual_fill_verified': False,
-            'model': 'long_option_entry_ask_exit_bid', 'entry_debit': float(debit),
-            'exit_credit': float(credit), 'estimated_net_pnl': float(credit - debit - fees),
-            'fees': float(fees), 'quote_sources': [entry[5], exit_[5]]}
+    return {"signal_id": signal_id, "status": "LEGACY_QUOTE_IDENTITY_UNVERIFIED",
+            "actual_fill_verified": False, "estimated_net_pnl": None,
+            "note": "Use point_in_time_replay_691050 with exact OSI and event/arrival timestamps."}
 
 
 # APEX 69.10.39 paper integration diagnostic patch.
