@@ -11,7 +11,9 @@ import os
 import threading
 from typing import Any, Dict, List, Optional
 
-_AUDIT_DIR = os.getenv("TRADE_AUDIT_DIR", os.path.join("data", "trade_audit"))
+from engine.persistent_store import persistent_file_dir
+
+_AUDIT_DIR = os.getenv("TRADE_AUDIT_DIR") or persistent_file_dir("trade_audit")
 _AUDIT_LOCK = threading.Lock()
 
 # Keys that must never be written to disk, at any nesting depth.

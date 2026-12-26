@@ -24,6 +24,12 @@ def _writable_data_dir() -> Optional[Path]:
     return None
 
 
+def persistent_file_dir(relative: str) -> str:
+    """Directory for plain files: on the /data disk when mounted, else in the project."""
+    base = _writable_data_dir()
+    return str(base / relative) if base else os.path.join("data", relative)
+
+
 def _legacy_project_path(filename: str) -> Path:
     return Path(__file__).resolve().parents[1] / filename
 

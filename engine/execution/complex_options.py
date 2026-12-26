@@ -47,6 +47,7 @@ class ComplexOrderIntent:
     order_type: str = "LIMIT"
     all_or_none: bool = False
     recommendation_id: str = ""
+    client_order_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

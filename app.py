@@ -28,6 +28,8 @@ from engine.storage_retention import audit as apex_storage_retention_audit
 from engine.institutional_intelligence_mesh import build_intelligence_mesh
 from engine.canonical_persistence import connect as canonical_sqlite_connect
 from engine import tv_webhook_guard as _tv_guard
+from engine.execution import safety_state as _safety_state
+from engine.log_redaction import redact as _redact
 from engine.scanner_settlement_phase_memory_attribution import (
     inspect as scanner_settlement_phase_memory_inspect,
 )
@@ -2304,11 +2306,11 @@ def safe_get_json(url: str, params: Optional[dict] = None, headers: Optional[dic
     try:
         r = requests.get(url, params=params, headers=headers or {}, timeout=timeout or REQUEST_TIMEOUT)
         if r.status_code != 200:
-            print(f"GET {url} failed HTTP {r.status_code}: {r.text[:180]}", flush=True)
+            print(_redact(f"GET {url} failed HTTP {r.status_code}: {r.text[:180]}"), flush=True)
             return None
         return r.json()
     except Exception as e:
-        print(f"GET {url} exception: {e}", flush=True)
+        print(_redact(f"GET {url} exception: {e}"), flush=True)
         return None
 
 
@@ -2368,7 +2370,7 @@ def safe_get_json_diagnostic(url: str, params: Optional[dict] = None, headers: O
                 "provider_response_kind": "TRANSPORT_ERROR",
                 "provider_json_parse_error": None,
                 "provider_error_code": type(exc).__name__,
-                "provider_error_message": str(exc)[:240],
+                "provider_error_message": _redact(exc)[:240],
                 "provider_request_host": host,
             },
         }
@@ -2378,11 +2380,11 @@ def safe_post_json(url: str, payload: dict, headers: Optional[dict] = None, time
     try:
         r = requests.post(url, json=payload, headers=headers or {}, timeout=timeout or REQUEST_TIMEOUT)
         if r.status_code != 200:
-            print(f"POST {url} failed HTTP {r.status_code}: {r.text[:180]}", flush=True)
+            print(_redact(f"POST {url} failed HTTP {r.status_code}: {r.text[:180]}"), flush=True)
             return None
         return r.json()
     except Exception as e:
-        print(f"POST {url} exception: {e}", flush=True)
+        print(_redact(f"POST {url} exception: {e}"), flush=True)
         return None
 
 
@@ -4609,7 +4611,7 @@ def send_telegram(text: str) -> bool:
         r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=10)
         return r.status_code == 200
     except Exception as e:
-        print(f"Telegram failed: {e}", flush=True)
+        print(_redact(f"Telegram failed: {e}"), flush=True)
         return False
 
 
@@ -5183,6 +5185,20 @@ GAMEPLAN_TICKERS = [x.strip().upper() for x in os.getenv("GAMEPLAN_TICKERS", "SP
 # In-memory store for the position monitor (does not need persistence across restarts)
 ACTIVE_POSITION: Dict[str, Any] = {}
 ACTIVE_POSITION_LOCK = threading.RLock()
+# The web worker restarts about every 80 requests; the monitored position must not.
+if not _safety_state.is_scanner_process():
+    ACTIVE_POSITION.update(_safety_state.load_position())
+
+
+@app.after_request
+def persist_active_position(response):
+    if request.path.startswith("/api/position"):
+        with ACTIVE_POSITION_LOCK:
+            snapshot = dict(ACTIVE_POSITION)
+        _safety_state.save_position(snapshot)
+    return response
+
+
 
 # In-memory store for the daily game plan (refreshed each premarket)
 DAILY_GAMEPLAN: Dict[str, Any] = {}
@@ -8170,6 +8186,7 @@ def api_institutional_os():
       - Response timing metadata: response_ms, partial, stale, timed_out_components
     """
     t_start = time.monotonic()
+    composed_at_epoch = time.time()  # age of this result, for the entry freshness check
     ticker = request.args.get("ticker", ASSISTANT_TICKER).upper()
     include_heatmap = request.args.get("heatmap", "0") == "1"   # default OFF — loaded lazily
     force = request.args.get("force", "0") == "1"
@@ -9314,6 +9331,7 @@ def api_institutional_os():
             except Exception as _spine_err:
                 print(f"spine ingest error (non-fatal): {_spine_err}", flush=True)
             # Cache the result for stale-data fallback and sub-endpoints
+            result["composed_at_epoch"] = composed_at_epoch
             with STATE_LOCK:
                 STATE["last_result"] = result
             result_payload = {
@@ -9844,11 +9862,38 @@ def api_position_execution_readiness_decision():
                     "message": "Preview decision recorded. No broker order was sent."})
 
 
+_TD10_STATES = {"SENDING": "UNKNOWN", "UNKNOWN": "UNKNOWN", "WORKING": "ACCEPTED", "FILLED": "FILLED",
+                "CANCELED": "CANCELED", "EXPIRED": "EXPIRED", "REJECTED": "REJECTED",
+                "NOT_SENT": "REJECTED", "NOT_FOUND": "REJECTED"}
+
+
+def _td10_refresh_order() -> None:
+    """Copy the order's real state from the ledger into the Phase 10 record."""
+    with ACTIVE_POSITION_LOCK:
+        record = dict((ACTIVE_POSITION.get("phase10_session") or {}).get("active_order") or {})
+    client_order_id = ((record.get("submission") or {}).get("data") or {}).get("client_order_id")
+    if not client_order_id:
+        return
+    try:
+        row = _safety_state.store().order(client_order_id)
+    except Exception as exc:
+        print(f"Phase 10 order state unavailable: {type(exc).__name__}: {exc}", flush=True)
+        return
+    if not row:
+        return
+    partial = row["status"] == "WORKING" and row["filled_qty"]
+    record["state"] = "PARTIALLY_FILLED" if partial else _TD10_STATES[row["status"]]
+    record["filled_quantity"] = row["filled_qty"]
+    with ACTIVE_POSITION_LOCK:
+        ACTIVE_POSITION["phase10_session"] = {"active_order": record}
+
+
 @app.route("/api/position/execution-control")
 def api_position_execution_control():
     """Return Phase 10 state without making a broker request."""
     if not TRADE_DIRECTOR_PHASE10_AVAILABLE:
         return jsonify({"ok": False, "error": "Phase 10 execution control unavailable"}), 503
+    _td10_refresh_order()
     with ACTIVE_POSITION_LOCK:
         readiness = dict(ACTIVE_POSITION.get("phase9_last_readiness") or {})
         decision = dict(ACTIVE_POSITION.get("phase9_last_decision") or {})
@@ -9859,9 +9904,14 @@ def api_position_execution_control():
 
 @app.route("/api/position/execution-control/prepare", methods=["POST"])
 def api_position_execution_control_prepare():
-    """Request an E*TRADE preview only after explicit user action."""
+    """Prepare a closing order for exact user confirmation. Nothing is sent yet.
+
+    E*TRADE holds the contracts against the resting stop, so its own preview can
+    only run after that stop is released. That happens on confirmation.
+    """
     if not TRADE_DIRECTOR_PHASE10_AVAILABLE:
         return jsonify({"ok": False, "error": "Phase 10 execution control unavailable"}), 503
+    _td10_refresh_order()
     with ACTIVE_POSITION_LOCK:
         readiness = dict(ACTIVE_POSITION.get("phase9_last_readiness") or {})
         decision = dict(ACTIVE_POSITION.get("phase9_last_decision") or {})
@@ -9886,17 +9936,16 @@ def api_position_execution_control_prepare():
             return jsonify({"ok": False, "error": "E*TRADE adapter is not configured", "broker_status": status}), 409
         if mode == "LIVE_CONFIRMATION" and adapter.mode != "production":
             return jsonify({"ok": False, "error": "LIVE_CONFIRMATION requires ETRADE_ENV=production"}), 409
-        result = adapter.preview_order(intent)
-        if not result.ok:
-            return jsonify({"ok": False, "error": "Broker preview failed", "broker": result.to_dict()}), 502
-        preview_data = dict(result.data or {})
-        broker_quantity_before = int((readiness.get("order_intent") or {}).get("held_quantity") or 0)
-        broker_preview_id = str(preview_data.get("preview_id") or "")
-        if not broker_preview_id:
-            return jsonify({"ok": False, "error": "Broker preview did not return a preview_id"}), 502
-        from engine.execution.canonical_execution import get_execution_boundary
-        get_execution_boundary().register_management_preview(
-            broker_preview_id, intent=intent, held_quantity=broker_quantity_before)
+        from engine.execution.osi import canonical as _canonical_osi
+        from engine.execution.trade_routes import live_contract
+        if not _canonical_osi(intent.osi_key):
+            return jsonify({"ok": False, "error": "Set the full option symbol on this position (for example "
+                                                  "SPXW--260706C07485000) before sending an order."}), 400
+        quote = live_contract(intent.osi_key) or {}
+        preview_data = {"preview_id": f"PENDING-{readiness.get('preview_id')}", "estimated_order": intent.to_dict(),
+                        "live_bid": quote.get("bid"), "live_ask": quote.get("ask"),
+                        "note": "On confirmation APEX releases the resting stop and sells at the live bid."}
+        broker_quantity_before = None  # read from E*TRADE when the order is sent
     record = td10_create_order_record(readiness, preview_data, mode)
     record["broker_quantity_before"] = broker_quantity_before
     record["broker_status"] = status
@@ -9906,8 +9955,8 @@ def api_position_execution_control_prepare():
         audit = list(ACTIVE_POSITION.get("phase10_audit") or [])
         audit.append(event)
         ACTIVE_POSITION["phase10_audit"] = audit[-200:]
-    _phase5_record_event({"time": now_et().strftime("%H:%M:%S"), "timestamp": event["timestamp"], "kind": "PHASE10_PREPARED", "recommendation": readiness.get("policy_action"), "summary": "Broker preview prepared; awaiting exact user confirmation.", "snapshot": event})
-    return jsonify({"ok": True, "order": record, "message": "Broker preview prepared. No order has been placed."})
+    _phase5_record_event({"time": now_et().strftime("%H:%M:%S"), "timestamp": event["timestamp"], "kind": "PHASE10_PREPARED", "recommendation": readiness.get("policy_action"), "summary": "Closing order prepared; awaiting exact user confirmation.", "snapshot": event})
+    return jsonify({"ok": True, "order": record, "message": "Closing order prepared. No order has been placed."})
 
 
 @app.route("/api/position/execution-control/confirm", methods=["POST"])
@@ -9936,16 +9985,15 @@ def api_position_execution_control_confirm():
             return jsonify({"ok": False, "error": "SANDBOX mode requires ETRADE_ENV=sandbox"}), 409
         if mode == "LIVE_CONFIRMATION" and not (adapter.mode == "production" and os.getenv("APEX_TD10_ALLOW_LIVE", "false").lower() == "true"):
             return jsonify({"ok": False, "error": "Live execution is not explicitly armed"}), 409
-        from engine.execution.canonical_execution import get_execution_boundary
-        result = get_execution_boundary().execute_management_exit(
-            adapter=adapter,
-            preview_id=str(record.get("broker_preview_id") or ""),
-            intent=intent,
-            held_quantity=int(record.get("broker_quantity_before") or 0),
-            confirmed=True,
-        )
-        submission = result.to_dict()
-        record["state"] = "ACCEPTED" if result.ok else "REJECTED"
+        from engine.execution.order_manager import manager as _order_manager
+        orders = _order_manager()
+        if orders is None:
+            return jsonify({"ok": False, "error": "Order manager is not running; close this in Power E*TRADE."}), 503
+        result = orders.close(intent.osi_key, intent.quantity, fallback_limit=intent.limit_price)
+        submission = {"ok": result["ok"], "mode": adapter.mode, "data": result,
+                      "errors": [result["error"]] if result.get("error") else []}
+        record["broker_quantity_before"] = result.get("held")
+        record["state"] = "FILLED" if result.get("status") == "FLAT" else _TD10_STATES.get(result.get("status"), "REJECTED")
     record["submission"] = submission
     record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     event = {"timestamp": now_et().strftime("%Y-%m-%d %H:%M:%S ET"), "kind": "SUBMITTED" if submission.get("ok") else "REJECTED", "control_id": record.get("control_id"), "state": record.get("state"), "mode": mode}
@@ -9972,16 +10020,23 @@ def api_position_execution_control_reconcile():
     if record.get("mode") == "PAPER":
         reconciliation = {"status": "MATCHED", "matched": True, "paper": True, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
     else:
+        from engine.execution.order_manager import manager as _order_manager
+        orders = _order_manager()
+        if orders is not None:
+            orders.sync()
+            _td10_refresh_order()
+            with ACTIVE_POSITION_LOCK:
+                record = dict((ACTIVE_POSITION.get("phase10_session") or {}).get("active_order") or record)
         adapter = TD10ETradeAdapter()
         result = adapter.get_positions(adapter.account_id_key)
         if not result.ok:
             return jsonify({"ok": False, "error": "Unable to read broker positions", "broker": result.to_dict()}), 502
         reconciliation = td10_reconcile_position(record, (result.data or {}).get("positions") or [])
     record["reconciliation"] = reconciliation
-    if not reconciliation.get("matched"):
+    # The state comes from E*TRADE's order list. A matching position count alone
+    # proves nothing about this order.
+    if not reconciliation.get("matched") and record.get("state") not in {"ACCEPTED", "UNKNOWN", "PARTIALLY_FILLED"}:
         record["state"] = "RECONCILIATION_REQUIRED"
-    elif record.get("state") in {"ACCEPTED", "UNKNOWN", "PARTIALLY_FILLED"}:
-        record["state"] = "FILLED"
     record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     with ACTIVE_POSITION_LOCK:
         ACTIVE_POSITION["phase10_session"] = {"active_order": record}
@@ -10619,8 +10674,13 @@ def api_execution_certification_kill_switch():
     body = request.get_json(silent=True) or {}
     if "active" not in body:
         return jsonify({"ok": False, "error": "active boolean is required"}), 400
-    switch = td30_set_kill_switch(bool(body.get("active")), str(body.get("reason") or "MANUAL"), str(body.get("scope") or "GLOBAL"))
-    return jsonify({"ok": True, "kill_switch": switch})
+    # bool("false") is True, so a text value used to switch the wrong way.
+    if not isinstance(body["active"], bool):
+        return jsonify({"ok": False, "error": "active must be true or false"}), 400
+    switch = td30_set_kill_switch(body["active"], str(body.get("reason") or "MANUAL"), str(body.get("scope") or "GLOBAL"))
+    saved = bool(switch.get("persisted"))
+    return jsonify({"ok": saved, "kill_switch": switch,
+                    **({} if saved else {"error": "The change could not be saved to disk."})}), (200 if saved else 503)
 
 
 @app.route("/api/evidence/status", methods=["GET"])
@@ -14073,8 +14133,12 @@ try:
             if not last:
                 return None
             from engine.institutional_decision_object import build_canonical_institutional_decision
-            return build_canonical_institutional_decision(
+            decision = build_canonical_institutional_decision(
                 last, session_state=(last.get("session") or (last.get("market_state") or {}).get("session_state")))
+            # The decision object is stamped when it is built, so an old result
+            # always looked new. Its age is the age of the market data behind it.
+            return {**decision, "timestamp": last.get("composed_at_epoch"),
+                    "generated_at": last.get("composed_at_epoch"), "narrative": {}}
         except Exception as _gov_err:
             _observe_degradation("execution_governance", "canonical_decision_provider", _gov_err,
                                  fallback="FAIL_CLOSED_NO_DECISION", suppressed=True)
@@ -14089,6 +14153,7 @@ try:
         polygon_chain_fetcher=_poly_chain_fetcher,
         polygon_expirations_provider=_poly_expirations_provider,
         decision_provider=_canonical_decision_for_governance,
+        alert=send_telegram,
     )
     print("APEX Trade Command Center routes registered (sandbox).", flush=True)
 except Exception as e:
@@ -14139,8 +14204,9 @@ try:
 
         def _atd_open_brackets():
             try:
-                from engine.execution.bracket_manager import get_bracket_manager
-                return [b.to_dict() for b in get_bracket_manager().open_brackets()]
+                from engine.execution.order_manager import manager as _order_manager
+                _orders = _order_manager()
+                return _orders.open_trades() if _orders else []
             except Exception as _atd_bracket_err:
                 _observe_degradation("active_trade_director", "open_brackets_provider", _atd_bracket_err,
                                      fallback="EMPTY_BRACKETS", suppressed=True)

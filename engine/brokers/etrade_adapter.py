@@ -26,6 +26,8 @@ import requests
 from engine.execution.broker_interface import (
     BrokerInterface, BrokerResult, OrderIntent, ChangeIntent,
 )
+from engine.execution.osi import Contract, canonical, parse
+from engine.log_redaction import redact
 from engine.options.options_data_bus import normalize_chain
 
 _SANDBOX_BASE = "https://apisb.etrade.com"
@@ -50,6 +52,98 @@ def oauth1_sign(method: str, url: str, params: Dict[str, str],
     key = f"{_pct(consumer_secret)}&{_pct(token_secret)}"
     digest = hmac.new(key.encode(), base.encode(), hashlib.sha1).digest()
     return base64.b64encode(digest).decode()
+
+
+# ── response reading ──────────────────────────────────────────────────────────
+# E*TRADE's own samples disagree: one record may be an object instead of a list,
+# numbers may be strings, and the first letter of a name may be either case.
+
+def _get(row: Any, *names: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        for name in names:
+            for key in (name, name[:1].lower() + name[1:], name[:1].upper() + name[1:]):
+                if row.get(key) not in (None, ""):
+                    return row[key]
+    return default
+
+
+def _rows(value: Any) -> List[Dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _num(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _epoch(value: Any) -> Optional[float]:
+    number = _num(value)
+    return None if not number else number / 1000.0 if number > 1e11 else number
+
+
+def _error_text(data: Dict[str, Any]) -> str:
+    error = _get(data, "Error") or _get(_get(data, "Messages"), "Message")
+    for row in _rows(error):
+        text = _get(row, "message", "description")
+        if text:
+            return redact(text)[:240]
+    return ""
+
+
+def _contract_of(row: Dict[str, Any]) -> str:
+    """Contract key of an order leg or a position."""
+    product = _get(row, "Product", default={})
+    for raw in (_get(row, "osiKey"), _get(product, "osiKey"), _get(product, "symbol"), _get(row, "symbolDescription")):
+        key = canonical(raw)
+        if key:
+            return key
+    try:
+        root = str(_get(product, "symbol") or "").upper()
+        year = int(_get(product, "expiryYear"))
+        return Contract("SPXW" if root == "SPX" else root,
+                        dt.date(year + 2000 if year < 100 else year, int(_get(product, "expiryMonth")),
+                                int(_get(product, "expiryDay"))).isoformat(),
+                        "CALL" if str(_get(product, "callPut") or "").upper().startswith("C") else "PUT",
+                        float(_get(product, "strikePrice"))).osi
+    except (TypeError, ValueError):
+        return ""
+
+
+_STATUS = {"EXECUTED": "FILLED", "CANCELLED": "CANCELED", "CANCELED": "CANCELED",
+           "EXPIRED": "EXPIRED", "REJECTED": "REJECTED"}
+
+
+def _order_row(order: Dict[str, Any]) -> Dict[str, Any]:
+    details = _rows(_get(order, "OrderDetail", default=[]))
+    detail = details[0] if details else {}
+    raw_status = str(_get(detail, "status") or "").upper()
+    legs = [{
+        "osi": _contract_of(leg),
+        "symbol": str(_get(_get(leg, "Product", default={}), "symbol") or "").upper(),
+        "action": str(_get(leg, "orderAction") or "").upper().replace(" ", "_").replace("_TO_", "_"),
+        "quantity": int(_num(_get(leg, "orderedQuantity", "quantity")) or 0),
+        "filled": int(_num(_get(leg, "filledQuantity")) or 0),
+        "avg_price": _num(_get(leg, "averageExecutionPrice")),
+        "costs": sum(abs(_num(_get(leg, name)) or 0.0) for name in ("estimatedCommission", "estimatedFees")),
+    } for d in details for leg in _rows(_get(d, "Instrument", default=[]))]
+    return {
+        "order_id": str(_get(order, "orderId") or ""),
+        # Anything not known to be finished still counts as able to trade.
+        "status": _STATUS.get(raw_status, "WORKING"), "broker_status": raw_status or "MISSING",
+        "price_type": str(_get(detail, "priceType") or "").upper(),
+        "limit_price": _num(_get(detail, "limitPrice")), "stop_price": _num(_get(detail, "stopPrice")),
+        "placed_epoch": _epoch(_get(detail, "placedTime")), "executed_epoch": _epoch(_get(detail, "executedTime")),
+        "legs": legs,
+    }
+
+
+def _wire_id(value: Any) -> Any:
+    """E*TRADE ids are numbers; APEX carries them as text."""
+    return int(value) if str(value).isdigit() else value
 
 
 class ETradeAdapter(BrokerInterface):
@@ -90,28 +184,57 @@ class ETradeAdapter(BrokerInterface):
         header = "OAuth " + ", ".join(f'{_pct(k)}="{_pct(v)}"' for k, v in sorted(oauth.items()))
         return header
 
+    def _send(self, method: str, url: str, query: Dict[str, str],
+              json_body: Optional[Dict[str, Any]]) -> "requests.Response":
+        headers = {"Authorization": self._auth_header(method, url, query if method == "GET" else None),
+                   "Accept": "application/json"}
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+        return requests.request(method, url, headers=headers, params=query,
+                                json=json_body, timeout=self.timeout)
+
+    def _renew_token(self) -> bool:
+        """Reactivate a token E*TRADE paused after two idle hours."""
+        try:
+            return self._send("GET", _PROD_BASE + "/oauth/renew_access_token", {}, None).status_code == 200
+        except Exception:
+            return False
+
     def _request(self, method: str, path: str, *, params: Optional[Dict[str, str]] = None,
                  json_body: Optional[Dict[str, Any]] = None) -> BrokerResult:
+        """One broker call. ``outcome`` says whether a failed call could have taken effect."""
         if not self.configured:
-            return BrokerResult(ok=False, mode=self.mode,
+            return BrokerResult(ok=False, mode=self.mode, outcome="NOT_SENT",
                                 errors=["E*TRADE not configured — set ETRADE_* env vars."])
         url = self.base + path
         query = params or {}
         try:
-            headers = {"Authorization": self._auth_header(method, url, query if method == "GET" else None),
-                       "Accept": "application/json"}
-            if json_body is not None:
-                headers["Content-Type"] = "application/json"
-            resp = requests.request(method, url, headers=headers, params=query,
-                                    json=json_body, timeout=self.timeout)
-            ct = resp.headers.get("content-type", "")
-            data = resp.json() if "json" in ct else {"raw": resp.text}
-            if resp.status_code >= 400:
-                return BrokerResult(ok=False, mode=self.mode, data=data,
-                                    errors=[f"E*TRADE {resp.status_code}"])
-            return BrokerResult(ok=True, mode=self.mode, data=data)
+            resp = self._send(method, url, query, json_body)
+            # 401 means E*TRADE did not process the call, so one repeat is safe.
+            if resp.status_code == 401 and self._renew_token():
+                resp = self._send(method, url, query, json_body)
         except Exception as e:
-            return BrokerResult(ok=False, mode=self.mode, errors=[f"request failed: {e}"])
+            never_left = isinstance(e, requests.exceptions.ConnectTimeout) or "NewConnectionError" in repr(e)
+            return BrokerResult(ok=False, mode=self.mode, outcome="NOT_SENT" if never_left else "UNKNOWN",
+                                errors=[redact(f"request failed: {type(e).__name__}: {e}")[:400]])
+        if resp.status_code == 204:
+            return BrokerResult(ok=True, mode=self.mode, data={"no_content": True})
+        try:
+            data = resp.json() if "json" in resp.headers.get("content-type", "") else {"raw": resp.text}
+            if not isinstance(data, dict):
+                data = {"raw": data}
+        except ValueError:
+            data = {"raw": resp.text}
+        if resp.status_code >= 400:
+            maybe_processed = resp.status_code >= 500 or resp.status_code == 408
+            detail = _error_text(data)
+            return BrokerResult(ok=False, mode=self.mode, data=data,
+                                outcome="UNKNOWN" if maybe_processed else "REJECTED",
+                                errors=[f"E*TRADE {resp.status_code}" + (f": {detail}" if detail else "")])
+        return BrokerResult(ok=True, mode=self.mode, data=data)
+
+    def _refused(self, message: str) -> BrokerResult:
+        return BrokerResult(ok=False, mode=self.mode, errors=[message], outcome="NOT_SENT")
 
     # ── interface methods ──────────────────────────────────────────────────
     def status(self) -> BrokerResult:
@@ -139,24 +262,59 @@ class ETradeAdapter(BrokerInterface):
         key = account_id_key or self.account_id_key
         if not key:
             return BrokerResult(ok=False, mode=self.mode, errors=["No account_id_key."])
-        r = self._request("GET", f"/v1/accounts/{key}/portfolio.json")
-        if not r.ok:
-            return r
-        positions = (((r.data or {}).get("PortfolioResponse") or {}).get("AccountPortfolio") or [{}])
         out: List[Dict[str, Any]] = []
-        for acct in positions:
-            for p in acct.get("Position", []) or []:
-                prod = p.get("Product", {})
-                out.append({
-                    "symbol": prod.get("symbol"),
-                    "security_type": prod.get("securityType"),
-                    "osi_key": prod.get("symbol"),
-                    "quantity": p.get("quantity"),
-                    "market_value": p.get("marketValue"),
-                    "cost_basis": p.get("totalCost"),
-                    "side": "LONG" if (p.get("quantity") or 0) >= 0 else "SHORT",
-                })
+        page, pages = 1, 1
+        while page <= pages:
+            r = self._request("GET", f"/v1/accounts/{key}/portfolio.json",
+                              params={"count": "50", "pageNumber": str(page)})
+            if not r.ok:
+                return r
+            root = _get(r.data, "PortfolioResponse")
+            if root is None:
+                if r.data.get("no_content"):  # nothing held
+                    break
+                return BrokerResult(ok=False, mode=self.mode, errors=["Unreadable E*TRADE portfolio response."])
+            for acct in _rows(_get(root, "AccountPortfolio", default=[])):
+                pages = min(20, max(pages, int(_num(_get(acct, "totalPages")) or 1)))
+                for p in _rows(_get(acct, "Position", default=[])):
+                    prod = _get(p, "Product", default={})
+                    quantity = _num(_get(p, "quantity")) or 0.0
+                    if str(_get(p, "positionType") or "").upper() == "SHORT":
+                        quantity = -abs(quantity)
+                    out.append({
+                        "symbol": _get(prod, "symbol"),
+                        "security_type": _get(prod, "securityType"),
+                        "osi_key": _contract_of(p),
+                        "quantity": int(quantity) if quantity.is_integer() else quantity,
+                        "market_value": _num(_get(p, "marketValue")),
+                        "cost_basis": _num(_get(p, "totalCost")),
+                        "side": "LONG" if quantity >= 0 else "SHORT",
+                    })
+            page += 1
         return BrokerResult(ok=True, mode=self.mode, data={"positions": out})
+
+    def list_orders(self, from_date: dt.date, to_date: dt.date) -> BrokerResult:
+        """Every order in the range. Incomplete or unreadable answers are failures."""
+        key = self.account_id_key
+        if not key:
+            return self._refused("No ETRADE_ACCOUNT_ID_KEY.")
+        params = {"count": "100", "fromDate": from_date.strftime("%m%d%Y"), "toDate": to_date.strftime("%m%d%Y")}
+        out: List[Dict[str, Any]] = []
+        for _ in range(20):
+            r = self._request("GET", f"/v1/accounts/{key}/orders.json", params=params)
+            if not r.ok:
+                return r
+            root = _get(r.data, "OrdersResponse")
+            if root is None:
+                if r.data.get("no_content"):
+                    return BrokerResult(ok=True, mode=self.mode, data={"orders": out})
+                return BrokerResult(ok=False, mode=self.mode, errors=["Unreadable E*TRADE order list."])
+            out.extend(_order_row(o) for o in _rows(_get(root, "Order", default=[])))
+            marker = _get(root, "marker")
+            if not marker or str(marker) == params.get("marker"):
+                return BrokerResult(ok=True, mode=self.mode, data={"orders": out})
+            params["marker"] = str(marker)
+        return BrokerResult(ok=False, mode=self.mode, errors=["E*TRADE order list has too many pages."])
 
     def get_option_expirations(self, symbol: str = "SPX") -> BrokerResult:
         r = self._request("GET", "/v1/market/optionexpiredate.json", params={"symbol": symbol})
@@ -208,16 +366,49 @@ class ETradeAdapter(BrokerInterface):
         return BrokerResult(ok=True, mode=self.mode, data={"contracts": contracts})
 
     # ── orders ─────────────────────────────────────────────────────────────
+    @staticmethod
+    def _instrument(symbol: str, osi_key: str, action: str, quantity: int) -> Dict[str, Any]:
+        product: Dict[str, Any] = {"securityType": "OPTN", "symbol": symbol}
+        contract = parse(osi_key)
+        if contract:
+            year, month, day = (int(x) for x in contract.expiration.split("-"))
+            product.update(callPut=contract.side, expiryYear=year, expiryMonth=month, expiryDay=day,
+                           strikePrice=contract.strike)
+        return {"Product": product, "orderAction": action, "quantityType": "QUANTITY",
+                "quantity": quantity, "osiKey": contract.osi if contract else osi_key}
+
+    def _finish_preview(self, r: BrokerResult) -> BrokerResult:
+        if r.ok:
+            ids = _rows(_get(_get(r.data, "PreviewOrderResponse"), "PreviewIds", default=[]))
+            r.data["preview_id"] = _get(ids[0], "previewId") if ids else None
+            if not r.data["preview_id"]:
+                return BrokerResult(ok=False, mode=self.mode, data=r.data, outcome="REJECTED",
+                                    errors=["E*TRADE returned no preview id. " + _error_text(r.data)])
+        return r
+
+    def _finish_place(self, r: BrokerResult) -> BrokerResult:
+        """A reply without an order id proves nothing either way."""
+        if not r.ok:
+            return r
+        root = _get(r.data, "PlaceOrderResponse", default={})
+        ids = _rows(_get(root, "OrderIds", default=[]))
+        order_id = (_get(ids[0], "orderId") if ids else None) or _get(root, "orderId")
+        if not order_id:
+            return BrokerResult(ok=False, mode=self.mode, data=r.data, outcome="UNKNOWN",
+                                errors=["E*TRADE replied without an order id; the order may exist."])
+        r.data["order_id"] = str(order_id)
+        r.outcome = "ACCEPTED"
+        return r
+
+    def _unusable(self, *osi_keys: str) -> Optional[BrokerResult]:
+        if not self.account_id_key:
+            return self._refused("No ETRADE_ACCOUNT_ID_KEY.")
+        bad = [k for k in osi_keys if parse(k) is None]
+        return self._refused(f"Not a full option contract key: {bad[0]!r}") if bad else None
+
     def _order_payload(self, intent: OrderIntent, preview: bool, *,
                        preview_id: Optional[str] = None) -> Dict[str, Any]:
-        etrade_action = {"BUY_OPEN": "BUY_OPEN", "SELL_CLOSE": "SELL_CLOSE"}.get(intent.action, intent.action)
-        instrument = {
-            "Product": {"securityType": "OPTN", "symbol": intent.symbol},
-            "orderAction": etrade_action,
-            "quantityType": "QUANTITY",
-            "quantity": intent.quantity,
-            "osiKey": intent.osi_key,
-        }
+        instrument = self._instrument(intent.symbol, intent.osi_key, intent.action, intent.quantity)
         order = {
             "allOrNone": "false",
             "priceType": intent.order_type,   # LIMIT / MARKET / STOP / STOP_LIMIT
@@ -229,7 +420,7 @@ class ETradeAdapter(BrokerInterface):
             order["limitPrice"] = intent.limit_price
         if intent.stop_price is not None:
             order["stopPrice"] = intent.stop_price
-        client_id = uuid.uuid4().hex[:20]
+        client_id = intent.client_order_id or uuid.uuid4().hex[:20]
         body: Dict[str, Any] = {
             ("PreviewOrderRequest" if preview else "PlaceOrderRequest"): {
                 "orderType": "OPTN",
@@ -238,38 +429,31 @@ class ETradeAdapter(BrokerInterface):
             }
         }
         if not preview and preview_id:
-            body["PlaceOrderRequest"]["PreviewIds"] = [{"previewId": preview_id}]
+            body["PlaceOrderRequest"]["PreviewIds"] = [{"previewId": _wire_id(preview_id)}]
         return body
 
     def preview_order(self, order_intent: OrderIntent) -> BrokerResult:
-        key = self.account_id_key
-        if not key:
-            return BrokerResult(ok=False, mode=self.mode, errors=["No ETRADE_ACCOUNT_ID_KEY."])
+        refusal = self._unusable(order_intent.osi_key)
+        if refusal:
+            return refusal
         body = self._order_payload(order_intent, preview=True)
-        r = self._request("POST", f"/v1/accounts/{key}/orders/preview.json", json_body=body)
-        if r.ok:
-            pid = (((r.data or {}).get("PreviewOrderResponse") or {}).get("PreviewIds") or [{}])[0].get("previewId")
-            r.data["preview_id"] = pid
-        return r
+        return self._finish_preview(self._request(
+            "POST", f"/v1/accounts/{self.account_id_key}/orders/preview.json", json_body=body))
 
     def place_order(self, preview_id: str, order_intent: OrderIntent) -> BrokerResult:
         if not self.trading_enabled:
-            return BrokerResult(ok=False, mode=self.mode,
-                                errors=["Order placement blocked — ETRADE_ENABLE_TRADING is not true."])
-        key = self.account_id_key
+            return self._refused("Order placement blocked — ETRADE_ENABLE_TRADING is not true.")
+        refusal = self._unusable(order_intent.osi_key)
+        if refusal:
+            return refusal
         body = self._order_payload(order_intent, preview=False, preview_id=preview_id)
-        return self._request("POST", f"/v1/accounts/{key}/orders/place.json", json_body=body)
+        return self._finish_place(self._request(
+            "POST", f"/v1/accounts/{self.account_id_key}/orders/place.json", json_body=body))
 
     def _complex_order_payload(self, intent, preview: bool, *, preview_id: Optional[str] = None) -> Dict[str, Any]:
         instruments = []
         for leg in intent.legs:
-            instruments.append({
-                "Product": {"securityType": "OPTN", "symbol": intent.symbol},
-                "orderAction": leg.action,
-                "quantityType": "QUANTITY",
-                "quantity": leg.quantity,
-                "osiKey": leg.osi_key,
-            })
+            instruments.append(self._instrument(intent.symbol, leg.osi_key, leg.action, leg.quantity))
         order = {
             "allOrNone": "true" if intent.all_or_none else "false",
             "priceType": "NET_CREDIT" if intent.price_effect == "NET_CREDIT" else ("NET_DEBIT" if intent.price_effect == "NET_DEBIT" else "LIMIT"),
@@ -279,31 +463,39 @@ class ETradeAdapter(BrokerInterface):
             "Instrument": instruments,
         }
         root = "PreviewOrderRequest" if preview else "PlaceOrderRequest"
-        body = {root: {"orderType": "OPTN", "clientOrderId": uuid.uuid4().hex[:20], "Order": [order]}}
+        shorts = [leg.strike for leg in intent.legs if leg.action.startswith("SELL")]
+        order_type = {2: "SPREADS", 4: "IRON_BUTTERFLY" if len(set(shorts)) == 1 else "IRON_CONDOR"}.get(
+            len(instruments), "OPTN")
+        client_id = intent.client_order_id or uuid.uuid4().hex[:20]
+        body = {root: {"orderType": order_type, "clientOrderId": client_id, "Order": [order]}}
         if not preview and preview_id:
-            body[root]["PreviewIds"] = [{"previewId": preview_id}]
+            body[root]["PreviewIds"] = [{"previewId": _wire_id(preview_id)}]
         return body
 
     def preview_complex_order(self, order_intent) -> BrokerResult:
-        key = self.account_id_key
-        if not key:
-            return BrokerResult(ok=False, mode=self.mode, errors=["No ETRADE_ACCOUNT_ID_KEY."])
-        r = self._request("POST", f"/v1/accounts/{key}/orders/preview.json", json_body=self._complex_order_payload(order_intent, True))
-        if r.ok:
-            pid = (((r.data or {}).get("PreviewOrderResponse") or {}).get("PreviewIds") or [{}])[0].get("previewId")
-            r.data["preview_id"] = pid
-        return r
+        refusal = self._unusable(*[leg.osi_key for leg in order_intent.legs])
+        if refusal:
+            return refusal
+        return self._finish_preview(self._request(
+            "POST", f"/v1/accounts/{self.account_id_key}/orders/preview.json",
+            json_body=self._complex_order_payload(order_intent, True)))
 
     def place_complex_order(self, preview_id: str, order_intent) -> BrokerResult:
         if not self.trading_enabled:
-            return BrokerResult(ok=False, mode=self.mode, errors=["Order placement blocked — ETRADE_ENABLE_TRADING is not true."])
-        key = self.account_id_key
-        return self._request("POST", f"/v1/accounts/{key}/orders/place.json", json_body=self._complex_order_payload(order_intent, False, preview_id=preview_id))
+            return self._refused("Order placement blocked — ETRADE_ENABLE_TRADING is not true.")
+        refusal = self._unusable(*[leg.osi_key for leg in order_intent.legs])
+        if refusal:
+            return refusal
+        return self._finish_place(self._request(
+            "POST", f"/v1/accounts/{self.account_id_key}/orders/place.json",
+            json_body=self._complex_order_payload(order_intent, False, preview_id=preview_id)))
 
     def cancel_order(self, order_id: str) -> BrokerResult:
-        key = self.account_id_key
-        body = {"CancelOrderRequest": {"orderId": order_id}}
-        return self._request("PUT", f"/v1/accounts/{key}/orders/cancel.json", json_body=body)
+        """Ask for a cancel. E*TRADE only acknowledges the request: poll list_orders."""
+        if not self.trading_enabled:
+            return self._refused("Cancel blocked — ETRADE_ENABLE_TRADING is not true.")
+        body = {"CancelOrderRequest": {"orderId": _wire_id(order_id)}}
+        return self._request("PUT", f"/v1/accounts/{self.account_id_key}/orders/cancel.json", json_body=body)
 
     def preview_change_order(self, order_id: str, change_intent: ChangeIntent) -> BrokerResult:
         key = self.account_id_key
@@ -331,6 +523,6 @@ class ETradeAdapter(BrokerInterface):
         if change_intent.new_stop_price is not None:
             order["priceType"] = "STOP"
             order["stopPrice"] = change_intent.new_stop_price
-        body = {"PlaceOrderRequest": {"orderType": "OPTN", "PreviewIds": [{"previewId": preview_id}],
+        body = {"PlaceOrderRequest": {"orderType": "OPTN", "PreviewIds": [{"previewId": _wire_id(preview_id)}],
                                       "Order": [order]}}
         return self._request("PUT", f"/v1/accounts/{key}/orders/{order_id}/change/place.json", json_body=body)

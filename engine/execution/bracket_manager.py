@@ -20,6 +20,8 @@ import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional
 
+from engine.persistent_store import persistent_file_dir
+
 _STATES = [
     "PLANNED", "PREVIEWED", "SENT", "PARTIALLY_FILLED", "FILLED", "PROTECTED",
     "TP1_HIT", "TP2_HIT", "TP3_HIT", "CLOSED",
@@ -85,7 +87,7 @@ class BracketManager:
         self._lock = threading.RLock()
         self._store: Dict[str, Bracket] = {}
         self._snapshot_path = snapshot_path or os.getenv(
-            "BRACKET_SNAPSHOT_PATH", os.path.join("data", "trade_audit", "brackets_state.json"))
+            "BRACKET_SNAPSHOT_PATH") or os.path.join(persistent_file_dir("trade_audit"), "brackets_state.json")
         self._load()
 
     # ── lifecycle ──────────────────────────────────────────────────────────

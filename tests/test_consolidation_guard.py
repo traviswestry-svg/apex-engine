@@ -40,6 +40,9 @@ TEST_ONLY_ALLOWLIST = {
     "engine.adaptive_morning_forecast_calibration",
     "engine.canonical_decision",
     "engine.dual_horizon_forecast_integrity",
+    # Superseded by engine.execution.order_manager: it recorded stops and exits
+    # that were never sent to a broker. Kept only for its state-machine tests.
+    "engine.execution.bracket_manager",
     "engine.execution.paper_lifecycle_validation",
     "engine.extended_market_session_compatibility",
     "engine.flow_learning_deadline_audit",
