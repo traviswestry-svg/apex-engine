@@ -152,7 +152,7 @@ async function clearPosition(){
 }
 
 function actionClass(a){a=(a||'').toUpperCase();if(a==='EXIT')return'bad';if(['TAKE_PARTIAL','TRIM_50','PROTECT_PROFIT'].includes(a))return'warn';return'good';}
-function actionLabel(a){a=(a||'HOLD').toUpperCase();if(a==='TAKE_PARTIAL'||a==='TRIM_50')return'TRIM 50%';if(a==='PROTECT_PROFIT')return'PROTECT PROFIT';return a;}
+function actionLabel(a){a=(a||'HOLD').toUpperCase();if(a==='TAKE_PARTIAL'||a==='TRIM_50')return'TRIM 50%';if(a==='PROTECT_PROFIT')return'PROTECT PROFIT';if(a==='NO_PRICE')return'NO PRICE — CHECK BROKER';return a;}
 function renderInstitutionalAnalysis(a){
   if(!a||!Array.isArray(a.components))return '';
   const cards=a.components.map(c=>{const cls=String(c.verdict||'neutral').toLowerCase();return `<div class="engine-card"><div class="engine-name">${esc(c.name)}</div><div class="engine-verdict ${cls}">${esc(c.verdict)}</div><div class="engine-reading">${esc(c.reading)}</div></div>`}).join('');
@@ -520,7 +520,7 @@ function renderTradeHero(m){
   <div class="hero-grid">
     <div class="hero-card"><div class="label">Option Premium</div><div class="big">${num(m.option_current_price)}</div><div class="sub">Entry ${num(p.option_entry_price)}</div></div>
     <div class="hero-card"><div class="label">Open P/L</div><div class="big ${pnl==null?'info':(Number(pnl)>=0?'good':'bad')}">${pnl==null?'--':money(pnl)}</div><div class="sub">${m.unrealized_pnl_pct==null?'Enter current premium':pct(m.unrealized_pnl_pct)}</div></div>
-    <div class="hero-card"><div class="label">Trade Health</div><div class="big ${health>=85?'good':health>=65?'warn':'bad'}">${health}/100</div><div class="health-track"><span style="width:${Math.max(0,Math.min(100,health))}%"></span></div></div>
+    <div class="hero-card"><div class="label">Trade Health</div><div class="big ${m.trade_health==null?'info':health>=85?'good':health>=65?'warn':'bad'}">${m.trade_health==null?'--':health+'/100'}</div><div class="health-track"><span style="width:${Math.max(0,Math.min(100,health))}%"></span></div></div>
     <div class="hero-card"><div class="label">SPX Move in Favor</div><div class="big ${Number(m.underlying_move_in_favor||0)>=0?'good':'bad'}">${m.underlying_move_in_favor==null?'--':(Number(m.underlying_move_in_favor)>=0?'+':'')+num(m.underlying_move_in_favor)}</div><div class="sub">Alignment ${num(m.alignment,0)} · GEX ${num(m.gex_score,0)}</div></div>
   </div>
   <div id="momentumLifecycleInline"></div>

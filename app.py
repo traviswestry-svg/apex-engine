@@ -27,6 +27,7 @@ from engine import health_response_memory_attribution as health_memory_attributi
 from engine.storage_retention import audit as apex_storage_retention_audit
 from engine.institutional_intelligence_mesh import build_intelligence_mesh
 from engine.canonical_persistence import connect as canonical_sqlite_connect
+from engine import tv_webhook_guard as _tv_guard
 from engine.scanner_settlement_phase_memory_attribution import (
     inspect as scanner_settlement_phase_memory_inspect,
 )
@@ -1530,6 +1531,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 WEBHOOK_SECRET = (os.getenv("TV_WEBHOOK_SECRET") or os.getenv("WEBHOOK_SECRET") or os.getenv("TRADINGVIEW_SECRET") or "").strip()
 SIGNAL_TTL_SECONDS = int(os.getenv("SIGNAL_TTL_SECONDS", "360"))
+# Entry alerts are refused this long after their bar closed.
+TV_MAX_BAR_AGE_SECONDS = float(os.getenv("TV_MAX_BAR_AGE_SECONDS", "120"))
+# During RTH, options flow older than this cannot approve a trade side.
+FLOW_MAX_AGE_SECONDS = float(os.getenv("FLOW_MAX_AGE_SECONDS", "180"))
 ASSISTANT_TICKER = os.getenv("ASSISTANT_TICKER", "SPX").strip().upper()
 ASSISTANT_SIGNAL_VALID_SECONDS = int(os.getenv("ASSISTANT_SIGNAL_VALID_SECONDS", str(SIGNAL_TTL_SECONDS)))
 ASSISTANT_DEFAULT_RISK_POINTS = float(os.getenv("ASSISTANT_DEFAULT_RISK_POINTS", "6"))
@@ -2560,8 +2565,37 @@ def get_intraday_bars(ticker: str, multiplier: int = 5, limit_days: int = 3) -> 
     start = today - dt.timedelta(days=max(limit_days * 3, 10))
     polygon_ticker = polygon_bar_ticker(ticker)
     url = f"https://api.polygon.io/v2/aggs/ticker/{polygon_ticker}/range/{multiplier}/minute/{start}/{end}"
-    data = safe_get_json(url, params={"adjusted": "true", "sort": "asc", "limit": 5000}, timeout=15)
+    # Polygon's limit counts underlying MINUTE bars, not returned bars. With an
+    # ascending sort, 5,000 silently cut off the newest sessions for any symbol
+    # that trades extended hours.
+    data = safe_get_json(url, params={"adjusted": "true", "sort": "asc", "limit": 50000}, timeout=15)
     return data.get("results", []) if data else []
+
+
+# Last-bar age allowed during RTH. Index bars are real time; the equity limit
+# leaves room for a 15-minute delayed stock plan.
+INDEX_MAX_BAR_AGE_SECONDS = 600
+EQUITY_MAX_BAR_AGE_SECONDS = 1500
+
+
+def get_live_intraday_bars(ticker: str, multiplier: int = 5, limit_days: int = 3) -> List[dict]:
+    """Intraday bars for live decisions; returns [] when the feed is stale in RTH.
+
+    Graders that need history keep using get_intraday_bars directly.
+    """
+    bars = get_intraday_bars(ticker, multiplier, limit_days)
+    if not bars or session_status() != "MARKET_OPEN":
+        return bars
+    now = now_et()
+    limit = INDEX_MAX_BAR_AGE_SECONDS if polygon_bar_ticker(ticker).startswith("I:") else EQUITY_MAX_BAR_AGE_SECONDS
+    since_open = (now - now.replace(hour=9, minute=30, second=0, microsecond=0)).total_seconds()
+    if since_open <= limit:
+        return bars  # today's first bars may not have printed yet
+    age = now.timestamp() - safe_float(bars[-1].get("t")) / 1000.0 - multiplier * 60
+    if age > limit:
+        print(f"STALE INTRADAY BARS {ticker}: last bar closed {age:.0f}s ago (limit {limit}s); ignored.", flush=True)
+        return []
+    return bars
 
 
 def get_intraday_bars_for_date(ticker: str, session_date: str, multiplier: int = 1) -> List[dict]:
@@ -2595,14 +2629,7 @@ def get_vix_price() -> Optional[float]:
                              (r.get("session") or {}).get("previous_close"), 0.0)
             if val > 0:
                 return val
-    # Fallback: VIXY ETF daily snapshot
-    data = safe_get_json(
-        "https://api.polygon.io/v2/snapshot/locale/us/markets/stocks/tickers/VIXY", timeout=10)
-    if data and "ticker" in data:
-        day = data["ticker"].get("day") or {}
-        val = safe_float(day.get("c") or day.get("vw"), 0.0)
-        if val > 0:
-            return val
+    # No substitute: VIXY is an ETF share price, not a VIX level.
     return None
 
 
@@ -2783,6 +2810,52 @@ def rows_from_tool_response(data: Any) -> List[dict]:
     return []
 
 
+def _post_quantdata_session(path: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Optional[dict]:
+    """POST a session-scoped QuantData tool, asking for today during RTH.
+
+    With no sessionDate the provider picks the session, which its docs describe
+    as the latest COMPLETED one. If it refuses today's date, retry without it;
+    the timestamp check in quantdata_flow_freshness then blocks old data.
+    """
+    url = f"{QUANTDATA_BASE_URL}{path}"
+    if session_status() == "MARKET_OPEN":
+        data = safe_post_json(url, {**payload, "sessionDate": now_et().date().isoformat()}, headers=headers, timeout=20)
+        if data is not None:
+            return data
+    return safe_post_json(url, payload, headers=headers, timeout=20)
+
+
+def _epoch_ms(value: Any) -> Optional[float]:
+    """Return a plausible epoch-millisecond value, else None."""
+    number = safe_float(value, 0.0)
+    return number if 1e12 <= number < 1e14 else None
+
+
+def _net_flow_latest_ms(data: Any) -> Optional[float]:
+    """Newest bucket time; net-flow responses are keyed by bucket start in ms."""
+    node = data.get("data") if isinstance(data, dict) else None
+    stamps = [_epoch_ms(k) for k in node] if isinstance(node, dict) else []
+    return max((x for x in stamps if x is not None), default=None)
+
+
+def quantdata_flow_freshness(flow: Dict[str, Any], order: Dict[str, Any]) -> Dict[str, Any]:
+    """Age of the older of the two flow feeds. Enforced only while RTH is open."""
+    stamps = {"net_flow": flow.get("flow_data_ms"), "order_flow": order.get("order_flow_data_ms")}
+    missing = [name for name, stamp in stamps.items() if not stamp]
+    known = [stamp for stamp in stamps.values() if stamp]
+    now_ms = dt.datetime.now(dt.timezone.utc).timestamp() * 1000.0
+    age = round((now_ms - min(known)) / 1000.0, 1) if known else None
+    if session_status() != "MARKET_OPEN":
+        fresh, status = True, "NOT_ENFORCED_OUTSIDE_RTH"
+    elif missing:
+        fresh, status = False, "NO_TIMESTAMPED_DATA:" + ",".join(missing)
+    elif age > FLOW_MAX_AGE_SECONDS:
+        fresh, status = False, "STALE"
+    else:
+        fresh, status = True, "FRESH"
+    return {"flow_data_fresh": fresh, "flow_data_status": status, "flow_data_age_seconds": age}
+
+
 def quantdata_flow_layer(ticker: str) -> Dict[str, Any]:
     """QuantData options net-flow layer using /v1/options/tool/net-flow."""
     if not QUANTDATA_API_KEY:
@@ -2791,12 +2864,8 @@ def quantdata_flow_layer(ticker: str) -> Dict[str, Any]:
         BREAKER.record_skip("quantdata_net_flow")
         return {"flow_score": 50.0, "flow_status": "NEUTRAL - CIRCUIT OPEN (repeated failures this scan)", "flow_notes": ["quantdata_net_flow skipped after repeated failures this scan cycle."], "call_premium": 0, "put_premium": 0, "call_ratio_pct": None}
     headers = {"Authorization": f"Bearer {QUANTDATA_API_KEY}", "Content-Type": "application/json"}
-    # Deliberately omit sessionDate: our own last_market_date() is calendar-correct
-    # but can land on a session QuantData hasn't finished finalizing yet (e.g. a
-    # weekend request for Friday). QuantData's documented default for an omitted
-    # sessionDate is "the latest completed trading session" -- let them resolve it.
     payload = {"dataMode": "NET_PREMIUM", "filter": {"ticker": ticker}}
-    data = safe_post_json(f"{QUANTDATA_BASE_URL}/options/tool/net-flow", payload, headers=headers, timeout=20)
+    data = _post_quantdata_session("/options/tool/net-flow", payload, headers)
     BREAKER.record_failure("quantdata_net_flow") if data is None else BREAKER.record_success("quantdata_net_flow")
     rows = rows_from_tool_response(data)
     call_sum = put_sum = 0.0
@@ -2810,10 +2879,13 @@ def quantdata_flow_layer(ticker: str) -> Dict[str, Any]:
     if total <= 0:
         return {"flow_score": 50.0, "flow_status": "NEUTRAL - NO FLOW RETURNED", "flow_notes": ["QuantData net-flow returned no usable rows."], "call_premium": 0, "put_premium": 0, "call_ratio_pct": None}
     call_ratio = abs(call_sum) / total * 100
-    bullish_score = max(0, min(100, 50 + (call_ratio - 50) * 1.2 + min(total / 5_000_000, 20)))
+    # Direction only. Size used to add up to 20 points, always toward CALL, so an
+    # even split on a large SPX day scored 70 and met the CALL threshold. CALL and
+    # PUT now both need about two thirds of premium on their side.
+    bullish_score = max(0, min(100, 50 + (call_ratio - 50) * 1.2))
     notes = [f"QuantData net-flow call ratio {call_ratio:.0f}%", f"Net-flow total ${total:,.0f}", f"Rows analyzed: {len(rows)}"]
-    status = "BULLISH NET FLOW" if bullish_score >= 65 else "BEARISH/PUT NET FLOW" if bullish_score <= 40 else "MIXED NET FLOW"
-    return {"flow_score": round(bullish_score, 1), "flow_status": status, "flow_notes": notes, "call_premium": round(call_sum, 0), "put_premium": round(put_sum, 0), "call_ratio_pct": round(call_ratio, 1)}
+    status = "BULLISH NET FLOW" if bullish_score >= 65 else "BEARISH/PUT NET FLOW" if bullish_score <= 35 else "MIXED NET FLOW"
+    return {"flow_data_ms": _net_flow_latest_ms(data), "flow_score": round(bullish_score, 1), "flow_status": status, "flow_notes": notes, "call_premium": round(call_sum, 0), "put_premium": round(put_sum, 0), "call_ratio_pct": round(call_ratio, 1)}
 
 
 def quantdata_order_flow_layer(ticker: str) -> Dict[str, Any]:
@@ -2825,7 +2897,7 @@ def quantdata_order_flow_layer(ticker: str) -> Dict[str, Any]:
         return {"order_flow_score": 50.0, "order_flow_status": "NEUTRAL - CIRCUIT OPEN (repeated failures this scan)", "order_flow_notes": ["quantdata_order_flow skipped after repeated failures this scan cycle."], "sweep_count": 0, "large_trade_premium": 0}
     headers = {"Authorization": f"Bearer {QUANTDATA_API_KEY}", "Content-Type": "application/json"}
     payload = {"filter": {"ticker": ticker}, "size": 75, "sort": {"field": "tradeTime", "direction": "DESCENDING"}}
-    data = safe_post_json(f"{QUANTDATA_BASE_URL}/options/tool/order-flow/consolidated", payload, headers=headers, timeout=20)
+    data = _post_quantdata_session("/options/tool/order-flow/consolidated", payload, headers)
     BREAKER.record_failure("quantdata_order_flow") if data is None else BREAKER.record_success("quantdata_order_flow")
     rows = rows_from_tool_response(data)
     if not rows:
@@ -2851,22 +2923,28 @@ def quantdata_order_flow_layer(ticker: str) -> Dict[str, Any]:
             sweep_count += 1
         if consolidation_type in ("BLOCK", "SPLIT"):
             block_count += 1
-        bullish_side = trade_side in ("ABOVE_ASK", "ASK", "AT_ASK")
-        bearish_side = trade_side in ("BELOW_BID", "BID", "AT_BID")
-        if bullish_side or (not bearish_side and contract_type == "CALL"):
+        # QuantData's sentiment rule: calls bought or puts sold are bullish; puts
+        # bought or calls sold are bearish; mid-market prints have no direction.
+        bought = trade_side in ("ABOVE_ASK", "ASK", "AT_ASK")
+        sold = trade_side in ("BELOW_BID", "BID", "AT_BID")
+        is_call, is_put = contract_type in ("CALL", "C"), contract_type in ("PUT", "P")
+        if (bought and is_call) or (sold and is_put):
             bull_premium += premium
-        elif bearish_side or contract_type == "PUT":
+        elif (bought and is_put) or (sold and is_call):
             bear_premium += premium
     if total_premium <= 0:
         score = 50.0
     else:
-        directional = ((bull_premium - bear_premium) / total_premium) * 25
+        # Size and urgency amplify whichever direction the tape shows; they never
+        # create one. 50 is neutral, 100 fully bullish, 0 fully bearish.
+        imbalance = (bull_premium - bear_premium) / total_premium
         size_boost = min(total_premium / 3_000_000, 18)
         sweep_boost = min(sweep_count * 1.5 + block_count, 12)
-        score = max(0, min(100, 50 + directional + size_boost + sweep_boost))
-    status = "BULLISH ORDER FLOW" if score >= 65 else "BEARISH ORDER FLOW" if score <= 40 else "MIXED ORDER FLOW"
+        score = max(0, min(100, 50 + imbalance * (25 + size_boost + sweep_boost)))
+    status = "BULLISH ORDER FLOW" if score >= 65 else "BEARISH ORDER FLOW" if score <= 35 else "MIXED ORDER FLOW"
     notes = [f"Consolidated premium ${total_premium:,.0f}", f"Sweeps {sweep_count}, blocks/splits {block_count}", f"Rows analyzed: {len(rows)}"]
-    return {"order_flow_score": round(score, 1), "order_flow_status": status, "order_flow_notes": notes, "sweep_count": sweep_count, "large_trade_premium": round(total_premium, 0)}
+    latest_ms = max((x for x in (_epoch_ms(r.get("tradeTime")) for r in rows) if x is not None), default=None)
+    return {"order_flow_data_ms": latest_ms, "order_flow_score": round(score, 1), "order_flow_status": status, "order_flow_notes": notes, "sweep_count": sweep_count, "large_trade_premium": round(total_premium, 0)}
 
 
 
@@ -2915,15 +2993,20 @@ def quantdata_gex_layer(ticker: str) -> Dict[str, Any]:
     # Defensive fallback if the modular package did not import.
     return {**empty, "gex_status": "NEUTRAL - GAMMA ENGINE UNAVAILABLE", "quality_flags": ["APEX_601_ENGINE_IMPORT_FAILED"], "gex_notes": ["APEX 6.0.1 gamma module was not importable."]}
 
-def flow_decision_gate(bias: str, net_premium: float, flow_score: float, order_flow_score: float, gex_score: float) -> Dict[str, Any]:
+def flow_decision_gate(bias: str, net_premium: float, flow_score: float, order_flow_score: float, gex_score: float,
+                       data_block_reason: Optional[str] = None) -> Dict[str, Any]:
     """Fast traffic-light decision gate for the Flow/GEX dashboard.
 
     This does not create a trade by itself. It approves or blocks the Pine signal side.
     Green = only trade the approved side. Yellow = reduce size / wait. Red = skip.
     """
+    if data_block_reason:
+        return {"decision": "NO TRADE", "decision_color": "RED", "approved_side": "NONE",
+                "institutional_alignment": 0.0, "decision_reasons": [data_block_reason]}
     reasons: List[str] = []
+    # Both scores are directional: 50 neutral, high bullish, low bearish.
     call_approved = (bias == "BULLISH" and net_premium > 0 and flow_score >= 70 and order_flow_score >= 65)
-    put_approved = (bias == "BEARISH" and net_premium < 0 and flow_score <= 30 and order_flow_score >= 65)
+    put_approved = (bias == "BEARISH" and net_premium < 0 and flow_score <= 30 and order_flow_score <= 35)
 
     if call_approved:
         decision = "TRADE APPROVED - CALL"
@@ -2939,7 +3022,7 @@ def flow_decision_gate(bias: str, net_premium: float, flow_score: float, order_f
         # Caution only when the picture is close but incomplete. Mixed/negative with no approved side is a no-trade for speed.
         close_to_call = bias == "BULLISH" and net_premium > 0 and flow_score >= 60
         close_to_put = bias == "BEARISH" and net_premium < 0 and flow_score <= 40
-        strong_order_only = order_flow_score >= 70 and bias != "MIXED"
+        strong_order_only = (order_flow_score >= 70 and bias == "BULLISH") or (order_flow_score <= 30 and bias == "BEARISH")
         if close_to_call or close_to_put or strong_order_only:
             decision = "CAUTION"
             color = "YELLOW"
@@ -2961,18 +3044,19 @@ def flow_decision_gate(bias: str, net_premium: float, flow_score: float, order_f
             reasons.append("Net premium is not supportive for calls")
         if net_premium >= 0 and bias == "BEARISH":
             reasons.append("Net premium is not supportive for puts")
-        if order_flow_score < 65:
-            reasons.append("Order flow score below confirmation threshold")
+        if not ((bias == "BULLISH" and order_flow_score >= 65) or (bias == "BEARISH" and order_flow_score <= 35)):
+            reasons.append("Order flow does not confirm the flow direction")
 
     # Simple 0-100 institutional alignment readout for faster visual decisions.
     if side == "CALL":
         alignment = min(100, max(0, flow_score * 0.55 + order_flow_score * 0.25 + (20 if net_premium > 0 else 0)))
     elif side == "PUT":
         put_flow_score = 100 - flow_score
-        alignment = min(100, max(0, put_flow_score * 0.55 + order_flow_score * 0.25 + (20 if net_premium < 0 else 0)))
+        alignment = min(100, max(0, put_flow_score * 0.55 + (100 - order_flow_score) * 0.25 + (20 if net_premium < 0 else 0)))
     else:
         directional_component = flow_score if net_premium > 0 else (100 - flow_score if net_premium < 0 else 50)
-        alignment = min(100, max(0, directional_component * 0.45 + order_flow_score * 0.25 + gex_score * 0.10))
+        order_component = order_flow_score if net_premium > 0 else (100 - order_flow_score if net_premium < 0 else 50)
+        alignment = min(100, max(0, directional_component * 0.45 + order_component * 0.25 + gex_score * 0.10))
 
     return {
         "decision": decision,
@@ -3030,17 +3114,12 @@ def signal_seconds_remaining(sig: Optional[Dict[str, Any]]) -> int:
 
 def assistant_price_from_signal_or_flow(flow_item: Dict[str, Any], signal: Optional[Dict[str, Any]]) -> float:
     for obj in (signal or {}, flow_item or {}):
-        for key in ("close", "price", "underlying_price", "last", "spot"):
+        for key in ("close", "price", "underlying_price", "last", "spot", "stock_price"):
             v = safe_float(obj.get(key), 0.0)
             if v > 0:
                 return v
-    zg = safe_float((flow_item or {}).get("zero_gamma"), 0.0)
-    cw = safe_float((flow_item or {}).get("call_wall"), 0.0)
-    pw = safe_float((flow_item or {}).get("put_wall"), 0.0)
-    if zg > 0:
-        return zg
-    vals = [x for x in [cw, pw] if x > 0]
-    return sum(vals) / len(vals) if vals else 0.0
+    # Zero gamma and the walls are levels, not prices. 0.0 means "no price".
+    return 0.0
 
 
 def round_to_strike(price: float, side: str, ticker: str) -> Optional[float]:
@@ -3094,12 +3173,18 @@ def build_assistant_trade_plan(flow_item: Dict[str, Any], signal: Optional[Dict[
     remaining = signal_seconds_remaining(signal)
     expired = bool(signal) and remaining <= 0
     session_ctx = market_session_context()
+    # Restate both directional scores as strength for this side.
+    side_flow = safe_float(flow_item.get("flow_score"), 50.0)
+    side_order = safe_float(flow_item.get("order_flow_score"), 50.0)
+    if side == "PUT":
+        side_flow, side_order = 100 - side_flow, 100 - side_order
     checklist = [
         {"label": "Market open", "ok": session_ctx.get("is_tradeable_session")},
         {"label": "Institutional side agrees", "ok": side in {"CALL", "PUT"} and flow_item.get("approved_side") == side},
         {"label": "Alignment >= 70", "ok": safe_float(flow_item.get("institutional_alignment"), 0) >= 70},
-        {"label": "Flow score >= 70", "ok": safe_float(flow_item.get("flow_score"), 0) >= 70},
-        {"label": "Order flow confirms", "ok": safe_float(flow_item.get("order_flow_score"), 0) >= 70},
+        {"label": "Flow score <= 30" if side == "PUT" else "Flow score >= 70",
+         "ok": side_flow >= 70},
+        {"label": "Order flow confirms", "ok": side_order >= 70},
         {"label": "Fresh Pine trigger", "ok": bool(signal) and not expired},
         {"label": "No stale chase", "ok": not expired},
     ]
@@ -3266,11 +3351,17 @@ def quantdata_flow_snapshot(ticker: str) -> Dict[str, Any]:
         bias = "BEARISH"
     else:
         bias = "MIXED"
-    decision = flow_decision_gate(bias, net_premium, flow_score_val, order_score_val, gex_score_val)
+    freshness = quantdata_flow_freshness(flow, order)
+    block_reason = None
+    if not freshness["flow_data_fresh"]:
+        age = freshness["flow_data_age_seconds"]
+        block_reason = f"Options flow is not current ({freshness['flow_data_status']}, age {'unknown' if age is None else f'{age:.0f}s'})"
+    decision = flow_decision_gate(bias, net_premium, flow_score_val, order_score_val, gex_score_val, block_reason)
     return {
         "ticker": ticker,
         "bias": bias,
         **decision,
+        **freshness,
         "flow_score": flow.get("flow_score"),
         "flow_status": flow.get("flow_status"),
         "call_premium": round(call_premium, 0),
@@ -4384,7 +4475,7 @@ def trade_plan(idea: Dict[str, Any]) -> Dict[str, Any]:
 
 def analyze_ticker(ticker: str, regime: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     daily = get_daily_bars(ticker)
-    intraday = get_intraday_bars(ticker, 5, 3)
+    intraday = get_live_intraday_bars(ticker, 5, 3)
     tech = technical_layer(ticker, daily, intraday)
     if not tech or tech["direction"] == "NEUTRAL":
         return None, {"ticker": ticker, "direction": (tech or {}).get("direction", "NEUTRAL"), "excluded_reason": "No directional technical setup (NEUTRAL or insufficient bars)."}
@@ -6186,6 +6277,41 @@ def _answer_phase5_question(question: str, monitor: Dict[str, Any]) -> Dict[str,
     return {"answer": answer, "topic": topic, "grounded": True, "advisory_only": True}
 
 
+def _no_price_position_status(pos: Dict[str, Any], flow_item: Dict[str, Any], flow_current: bool) -> Dict[str, Any]:
+    """Monitor payload when no live underlying price exists."""
+    reasons = ["No live SPX price. Stop and targets are NOT being checked; use your broker screen."]
+    side, approved = pos.get("side"), str(flow_item.get("approved_side") or "NONE").upper()
+    if flow_current and approved in ("CALL", "PUT") and approved != side:
+        reasons.append(f"Flow/GEX now approves {approved}, opposing your {side} position.")
+    checked_at = now_et().strftime("%Y-%m-%d %H:%M:%S ET")
+    return {
+        "status": "MONITORING", "price_status": "NO_PRICE", "position": pos, "current_price": None,
+        "option_current_price": safe_float(pos.get("option_current_price"), 0.0) or None,
+        "unrealized_pnl": None, "unrealized_pnl_pct": None, "underlying_move_in_favor": None,
+        "trade_health": None, "confidence": None, "approved_side": approved if flow_current else "NONE",
+        "alignment": None, "gex_score": None, "recommendation": "NO_PRICE", "priority": "URGENT",
+        "reasons": reasons, "recommendation_timeline": list(pos.get("recommendation_timeline") or []),
+        "checked_at": checked_at,
+    }
+
+
+def _position_level_error(side: str, entry: float, stop: float, t1: float, t2: float) -> Optional[str]:
+    """Validate levels. Stop and targets are optional (0) but must make sense."""
+    if not all(math.isfinite(x) for x in (entry, stop, t1, t2)) or min(stop, t1, t2) < 0:
+        return "stop and targets must be positive numbers"
+    if entry <= 0:
+        return "entry_price is required and must be greater than zero"
+    sign = 1 if side == "CALL" else -1
+    if stop > 0 and (entry - stop) * sign <= 0:
+        return f"stop must be {'below' if sign > 0 else 'above'} entry for a {side}"
+    for name, level in (("target1", t1), ("target2", t2)):
+        if level > 0 and (level - entry) * sign <= 0:
+            return f"{name} must be {'above' if sign > 0 else 'below'} entry for a {side}"
+    if t1 > 0 and t2 > 0 and (t2 - t1) * sign < 0:
+        return "target2 must be at or beyond target1"
+    return None
+
+
 def monitor_active_position() -> Dict[str, Any]:
     """
     Checks the currently tracked position against live Flow/GEX.
@@ -6205,12 +6331,23 @@ def monitor_active_position() -> Dict[str, Any]:
     t2 = safe_float(pos.get("target2"), 0.0)
 
     flow_item = quantdata_flow_snapshot(ticker)
-    current_price = safe_float(flow_item.get("stock_price") or flow_item.get("zero_gamma"), 0.0)
+    current_price = safe_float(flow_item.get("stock_price"), 0.0)
+    flow_current = flow_item.get("flow_data_fresh") is not False
     approved_side = (flow_item.get("approved_side") or "NONE").upper()
     alignment = safe_float(flow_item.get("institutional_alignment"), 0.0)
     gex_score = safe_float(flow_item.get("gex_score"), 50.0)
 
+    if not math.isfinite(current_price) or current_price <= 0:
+        # Without a price, stop and target status is unknown. Say so instead of
+        # guessing HOLD or EXIT, and send the trader to the broker screen.
+        return _no_price_position_status(pos, flow_item, flow_current)
+    if not flow_current:
+        # Old flow must not drive management; price levels still do.
+        approved_side, alignment, gex_score = "NONE", 50.0, 50.0
+
     reasons = []
+    if not flow_current:
+        reasons.append(f"Options flow is not current ({flow_item.get('flow_data_status')}); using price levels only.")
     recommendation = "HOLD"
     priority = "INFO"
 
@@ -6232,28 +6369,31 @@ def monitor_active_position() -> Dict[str, Any]:
         recommendation = "TAKE_PARTIAL" if recommendation == "HOLD" else recommendation
 
     # Price target checks (if we have current price)
+    # A level of 0 means it was not supplied, so it is never "reached".
+    if stop <= 0:
+        reasons.append("No stop level was recorded; APEX cannot warn you at your stop.")
     if current_price > 0 and entry > 0:
         if side == "CALL":
-            if current_price >= t2:
+            if t2 > 0 and current_price >= t2:
                 reasons.append(f"Price {current_price:.2f} has reached Target 2 ({t2:.2f}).")
                 recommendation = "EXIT"
                 priority = "URGENT"
-            elif current_price >= t1:
+            elif t1 > 0 and current_price >= t1:
                 reasons.append(f"Price {current_price:.2f} has reached Target 1 ({t1:.2f}). Consider partials.")
                 recommendation = "TAKE_PARTIAL" if recommendation == "HOLD" else recommendation
-            elif current_price <= stop:
+            elif stop > 0 and current_price <= stop:
                 reasons.append(f"Price {current_price:.2f} has hit stop ({stop:.2f}).")
                 recommendation = "EXIT"
                 priority = "URGENT"
         elif side == "PUT":
-            if current_price <= t2:
+            if t2 > 0 and current_price <= t2:
                 reasons.append(f"Price {current_price:.2f} has reached Target 2 ({t2:.2f}).")
                 recommendation = "EXIT"
                 priority = "URGENT"
-            elif current_price <= t1:
+            elif t1 > 0 and current_price <= t1:
                 reasons.append(f"Price {current_price:.2f} has reached Target 1 ({t1:.2f}). Consider partials.")
                 recommendation = "TAKE_PARTIAL" if recommendation == "HOLD" else recommendation
-            elif current_price >= stop:
+            elif stop > 0 and current_price >= stop:
                 reasons.append(f"Price {current_price:.2f} has hit stop ({stop:.2f}).")
                 recommendation = "EXIT"
                 priority = "URGENT"
@@ -6900,6 +7040,44 @@ def api_assistant():
         TRADE_ASSISTANT_STATE["last_decision"] = assistant
     return jsonify({"ok": True, "version": VERSION, "ticker": ticker, "flow": flow_item, "assistant": assistant})
 
+_TV_EVENTS = _tv_guard.WebhookEventStore(lambda: get_db_connection())
+
+
+def _record_tv_management(payload: Dict[str, Any], item: Any, ticker: str) -> Dict[str, Any]:
+    """Log an exit/target/stop/add message. It can never create an entry."""
+    event = {
+        "ticker": ticker, "action": item.action, "side": item.side or None,
+        "price": payload.get("price"), "reason": payload.get("reason"),
+        "strategy_id": payload.get("strategy_id"), "bar_time": payload.get("bar_time"),
+        "bar_age_seconds": item.bar_age_seconds,
+        "received_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "execution_authority": False,
+    }
+    with STATE_LOCK:
+        log = SCANNER_STATE.setdefault("tv_management_log", [])
+        log.insert(0, event)
+        SCANNER_STATE["tv_management_log"] = log[:50]
+    cleared = False
+    if item.action in _tv_guard.EXIT_ACTIONS:
+        # The script closed this trade, so its entry must stop showing as live. An
+        # exit without a bar time, or from before the entry, leaves it alone.
+        with TRADE_ASSISTANT_LOCK:
+            last = TRADE_ASSISTANT_STATE.get("last_signal") or {}
+            entry_bar = _tv_guard.parse_bar_time(last.get("bar_time"))
+            if (last.get("ticker") == ticker and last.get("signal") == item.side
+                    and item.bar_time is not None and entry_bar is not None and item.bar_time >= entry_bar):
+                TRADE_ASSISTANT_STATE.update({
+                    "last_signal": None, "last_decision": None, "fresh_signal": False, "alert": False,
+                    "state": "SIGNAL_EXITED", "priority": "INFO",
+                    "message": f"Pine closed its {item.side} trade.",
+                    "action": "Do not enter on the earlier trigger. Wait for the next one.",
+                    "trade_plan": {},
+                })
+                cleared = True
+    event["cleared_entry_signal"] = cleared
+    return event
+
+
 @app.route("/tv_signal", methods=["POST"])
 def tv_signal():
     # force=True: TradingView posts JSON with a text/plain Content-Type;
@@ -6907,6 +7085,8 @@ def tv_signal():
     # rejecting a correct secret (root cause of the 2026-07-27 session-long
     # webhook outage). silent=True keeps malformed bodies from raising.
     payload = request.get_json(silent=True, force=True) or {}
+    if not isinstance(payload, dict):
+        payload = {}
     secret = str(payload.get("secret", "")).strip()
     if not WEBHOOK_SECRET:
         return jsonify({"ok": False, "error": "webhook disabled: secret not configured"}), 503
@@ -6940,12 +7120,48 @@ def tv_signal():
         return jsonify({"ok": True, "version": VERSION, "accepted": "BPSPX", "breadth_regime": breadth})
 
     ticker = normalize_signal_ticker(str(payload.get("ticker", ASSISTANT_TICKER)))
-    side   = str(payload.get("signal", payload.get("side", "NONE"))).upper()
+    now = dt.datetime.now(dt.timezone.utc)
+    item = _tv_guard.classify(payload, now=now, max_bar_age_seconds=TV_MAX_BAR_AGE_SECONDS)
+    summary = {"action": item.action, "side": item.side, "bar_age_seconds": item.bar_age_seconds,
+               "warnings": item.warnings}
+    if item.kind == _tv_guard.REJECT:
+        print(f"WEBHOOK REJECTED ({item.reason}): action={item.action[:40]!r} side={item.side!r} "
+              f"ticker={ticker[:20]!r} bar_age={item.bar_age_seconds}", flush=True)
+        return jsonify({"ok": False, "error": item.reason, **summary}), item.http_status
+    key = _tv_guard.event_key(payload, item)
+    if not _TV_EVENTS.claim(key, item, ticker=ticker, now=now):
+        return jsonify({"ok": True, "duplicate": True, "kind": item.kind, **summary})
+    try:
+        if item.kind == _tv_guard.MANAGEMENT:
+            event = _record_tv_management(payload, item, ticker)
+            response = jsonify({"ok": True, "version": VERSION, "kind": item.kind, "event": event, **summary})
+        else:
+            response = _process_tv_entry(payload, ticker, item)
+    except Exception:
+        # Release the claim so TradingView's re-send after this 500 is accepted.
+        _TV_EVENTS.release(key)
+        raise
+    _TV_EVENTS.finish(key)
+    return response
+
+
+@app.route("/api/tv_management_log")
+def api_tv_management_log():
+    """Recent Pine exit/target/stop messages. Informational only."""
+    with STATE_LOCK:
+        log = list(SCANNER_STATE.get("tv_management_log") or [])
+    return jsonify({"ok": True, "count": len(log), "events": log})
+
+
+def _process_tv_entry(payload: Dict[str, Any], ticker: str, item: Any):
+    """Entry pipeline. Called only for a validated, first-seen ENTRY alert."""
+    side = item.side
 
     # Full signal enriched with Pine v6 context fields
     signal = {
         "ticker":       ticker,
         "signal":       side,
+        "action":       item.action,
         "direction":    str(payload.get("direction", "")),
         "price":        payload.get("price"),
         "score":        payload.get("score"),
@@ -7042,7 +7258,9 @@ def tv_signal():
             f"Internals: {signal.get('intern_score','--')}/3 · Signal #{signal.get('signal_num','--')}"
         )
 
-    return jsonify({"ok": True, "version": VERSION, "signal": signal, "flow": flow_item, "assistant": assistant})
+    return jsonify({"ok": True, "version": VERSION, "kind": item.kind, "warnings": item.warnings,
+                    "bar_age_seconds": item.bar_age_seconds,
+                    "signal": signal, "flow": flow_item, "assistant": assistant})
 
 @app.route("/api/signal_scorecard")
 def api_signal_scorecard():
@@ -8016,7 +8234,7 @@ def api_institutional_os():
                 ("spy_bars:SPY:260", get_daily_bars, ("SPY", 260), []),
                 ("qqq_bars:QQQ:260", get_daily_bars, ("QQQ", 260), []),
                 (f"daily_bars:{ticker}:260", get_daily_bars, (ticker, 260), []),
-                (f"intraday_bars:{ticker}:5:3", get_intraday_bars, (ticker, 5, 3), []),
+                (f"intraday_bars:{ticker}:5:3", get_live_intraday_bars, (ticker, 5, 3), []),
                 ("vix_price", get_vix_price, (), None),
             )
             _provider_results, _provider_degraded, _provider_status = _ios_fetch_many(
@@ -9327,6 +9545,9 @@ def api_position():
         notes = str(body.get("notes", "") or "").strip()
         if not ticker or side not in ("CALL", "PUT"):
             return jsonify({"ok": False, "error": "side must be CALL or PUT"}), 400
+        level_error = _position_level_error(side, entry, stop, t1, t2)
+        if level_error:
+            return jsonify({"ok": False, "error": level_error}), 400
         pos = set_active_position(ticker, side, entry, stop, t1, t2, quantity, option_symbol, notes, option_entry_price)
         if TRADE_DIRECTOR_PHASE36_AVAILABLE:
             entry_evidence = body.get("entry_quality_evidence") or {}
@@ -10864,7 +11085,7 @@ def api_nine_engines():
             f_spy   = pool.submit(get_daily_bars, "SPY", 260)
             f_qqq   = pool.submit(get_daily_bars, "QQQ", 260)
             f_daily = pool.submit(get_daily_bars, ticker, 260)
-            f_intra = pool.submit(get_intraday_bars, ticker, 5, 3)
+            f_intra = pool.submit(get_live_intraday_bars, ticker, 5, 3)
             f_vix   = pool.submit(get_vix_price)
 
         _fb_flow,  _ = _safe_result(f_flow,  "fb_flow",  {})

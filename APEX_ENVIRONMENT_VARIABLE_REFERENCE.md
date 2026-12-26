@@ -192,6 +192,8 @@ This reference is generated from the authoritative registry in `engine/configura
 | `TRADE_AUDIT_DIR` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `TRADE_NO_NEW_AFTER_ET` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `TRADINGVIEW_SECRET` | EXECUTION | DEPRECATED | — | string | — | Yes | Legacy TradingView secret; use TV_WEBHOOK_SECRET. | `[REDACTED_SECRET]` |
+| `TV_MAX_BAR_AGE_SECONDS` | RISK | OPTIONAL | 120 | number | — | No | Seconds after bar close during which a Pine entry alert is accepted. | `120` |
+| `FLOW_MAX_AGE_SECONDS` | RISK | OPTIONAL | 180 | number | — | No | Maximum options-flow age in seconds that may approve a side during RTH. | `180` |
 | `TV_WEBHOOK_SECRET` | APPLICATION | CONDITIONAL | — | string | — | Yes | TradingView webhook authentication secret. | `[REDACTED_SECRET]` |
 | `WEBHOOK_SECRET` | APPLICATION | DEPRECATED | — | string | — | Yes | Legacy webhook secret; use TV_WEBHOOK_SECRET. | `[REDACTED_SECRET]` |
 | `WRITE_FEATURES_IN_SCANNER` | FEATURE_FLAGS | OPTIONAL | — | boolean | true, false | No | APEX runtime setting used by feature flags components. | `<value>` |

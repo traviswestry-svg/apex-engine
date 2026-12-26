@@ -183,9 +183,13 @@ def build_flow_intelligence_2(
     dp_adj_score = dp_score if dp_avail else 50.0
     dealer_r    = _sf((dealer_delta or {}).get("confidence") or (dealer_gamma or {}).get("score"), 50.0)
 
+    # Both inputs are directional (0 bearish, 100 bullish). Conviction measures
+    # strength, so bearish readings must count as much as bullish ones.
+    flow_strength  = 50.0 + abs(flow_score - 50.0)
+    order_strength = 50.0 + abs(order_score - 50.0)
     conviction = (
-        flow_score  * 0.30 +
-        order_score * 0.25 +
+        flow_strength  * 0.30 +
+        order_strength * 0.25 +
         sweep_score * 0.20 +
         block_score * 0.10 +
         dp_adj_score * 0.10 +
@@ -205,11 +209,11 @@ def build_flow_intelligence_2(
 
     # Intent classification
     directional_tape = sweep_count > 0 or abs(block_prem) > 0 or abs(split_prem) > 0
-    directional_confirmed = directional_tape and order_score >= 60 and flow_score not in (0, 50)
-    if call_ratio > 58 and net_prem > 0 and directional_confirmed:
+    directional_confirmed = directional_tape and flow_score != 50
+    if call_ratio > 58 and net_prem > 0 and directional_confirmed and order_score >= 60:
         flow_intent  = "BULLISH_ACCUMULATION"
         intent_note  = f"Buyer-confirmed call flow dominates at {call_ratio:.0f}%. Net flow {_fmtM(net_prem)} bullish."
-    elif call_ratio < 42 and net_prem < 0 and directional_confirmed:
+    elif call_ratio < 42 and net_prem < 0 and directional_confirmed and order_score <= 40:
         flow_intent  = "BEARISH_DISTRIBUTION"
         intent_note  = f"Seller-confirmed put flow dominates at {100-call_ratio:.0f}%. Net flow {_fmtM(abs(net_prem))} bearish."
     elif call_ratio > 58 and net_prem > 0:
