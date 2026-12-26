@@ -197,7 +197,7 @@ class OrderManager:
         claimed = {r["order_id"] for r in self.store.orders("order_id IS NOT NULL")}
         found = [o for o in book.orders if o["order_id"] and o["order_id"] not in claimed and self._same_order(row, o)]
         cid = row["client_order_id"]
-        if len(found) == 1:
+        if len(found) == 1 and found[0].get("client_order_id") == cid:
             self.store.update_order(cid, order_id=found[0]["order_id"], status="WORKING",
                                     note="Found at E*TRADE after an unanswered request.")
             audit("ORDER_RESOLVED", {"client_order_id": cid, "order_id": found[0]["order_id"]})
@@ -205,16 +205,15 @@ class OrderManager:
             return
         if row["status"] == "NOT_FOUND":
             return
-        if len(found) > 1:
+        if found:
             self.store.update_order(cid, status="UNKNOWN", clean_reads=0,
                                     note="Several E*TRADE orders match: " + ", ".join(o["order_id"] for o in found))
             self._tell(f"ambiguous:{cid}", "APEX cannot tell which E*TRADE order is its own. New entries stay "
                                            "blocked until you settle it on the Trade Command page.")
             return
         reads = row["clean_reads"] + 1
-        gone = reads >= CLEAN_READS_FOR_NOT_FOUND and self._clock() - row["created_epoch"] >= NOT_FOUND_MIN_AGE
-        self.store.update_order(cid, status="NOT_FOUND" if gone else "UNKNOWN", clean_reads=reads,
-                                note="Not in E*TRADE's order list." if gone else "Waiting for E*TRADE to confirm.")
+        self.store.update_order(cid, status="UNKNOWN", clean_reads=reads,
+                                note="Waiting for E*TRADE to confirm; absence is not proof.")
 
     def _copy_status(self, row: Mapping[str, Any], order: Mapping[str, Any]) -> None:
         legs = order["legs"]
@@ -267,8 +266,10 @@ class OrderManager:
         out = []
         if unknown:
             out.append(f"Today's result cannot be verified: no opening price for {', '.join(unknown)}.")
-        if realized <= -abs(limit):
+        if not limit or realized <= -abs(limit):
             out.append(f"Daily loss limit reached: ${realized:,.2f} today, limit ${abs(limit):,.0f}.")
+        if self.store.open_entries():
+            out.append("Existing exposure must be reconciled and closed before new risk.")
         if trades >= _max_trades_per_day():
             out.append(f"Daily trade limit reached: {trades} of {_max_trades_per_day()}.")
         return out
@@ -600,8 +601,8 @@ class OrderManager:
                 return {"ok": False, "error": f"E*TRADE could not be read ({problem})."}
             if order_id:
                 match = next((o for o in book.orders if o["order_id"] == str(order_id)), None)
-                if match is None:
-                    return {"ok": False, "error": "E*TRADE does not list that order id."}
+                if match is None or not self._same_order(row, match):
+                    return {"ok": False, "error": "E*TRADE order identity does not match."}
                 self.store.update_order(client_order_id, order_id=str(order_id), status="WORKING", note="Set by user.")
                 self._apply(book)
                 return {"ok": True, "status": self.store.order(client_order_id)["status"]}
@@ -610,8 +611,7 @@ class OrderManager:
                 return {"ok": False, "error": "E*TRADE lists an order that matches. Give its order id instead."}
             if not not_placed:
                 return {"ok": False, "error": "Give the order id, or confirm that it was not placed."}
-            self.store.update_order(client_order_id, status="NOT_FOUND", note="User confirmed it was not placed.")
-            return {"ok": True, "status": "NOT_FOUND"}
+            return {"ok": False, "error": "Absence is not affirmative broker non-placement evidence; remains quarantined."}
 
     # ── flatten ───────────────────────────────────────────────────────────
     def flatten(self, budget_seconds: float = 25.0) -> Dict[str, Any]:

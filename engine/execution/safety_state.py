@@ -33,7 +33,7 @@ EASTERN = ZoneInfo("America/New_York")
 
 # Order lifecycle. LIVE rows may still change at the broker.
 LIVE = ("SENDING", "UNKNOWN", "WORKING")
-UNRESOLVED = ("SENDING", "UNKNOWN")
+UNRESOLVED = ("SENDING", "UNKNOWN", "NOT_FOUND")
 NEVER_OPENED = ("REJECTED", "NOT_SENT", "NOT_FOUND")
 
 _SCHEMA = """
@@ -180,7 +180,7 @@ class SafetyStore:
         return self.orders("status IN ('SENDING','UNKNOWN','WORKING')")
 
     def unresolved(self) -> List[Dict[str, Any]]:
-        return self.orders("status IN ('SENDING','UNKNOWN')")
+        return self.orders("status IN ('SENDING','UNKNOWN','NOT_FOUND')")
 
     def open_entries(self) -> List[Dict[str, Any]]:
         """Single-contract entries whose contracts APEX must still watch."""

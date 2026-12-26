@@ -43,8 +43,8 @@ class RiskLimits:
     symbol_whitelist: tuple = ("SPX", "SPXW")
     sandbox_only: bool = True                     # ETRADE_ENABLE_TRADING flips this
     require_confirmation: bool = True
-    max_contracts: int = 10
-    max_risk_per_trade: float = 2000.0            # dollars
+    max_contracts: int = 1
+    max_risk_per_trade: float = 1500.0            # dollars
     max_daily_loss: float = 1000.0                # dollars
     no_new_trades_after_et: str = "11:30"         # HH:MM ET
     session_open_et: str = "09:35"
@@ -55,12 +55,18 @@ class RiskLimits:
 
     @classmethod
     def from_env(cls) -> "RiskLimits":
+        from engine.execution.safety_policy_691050 import SafetyPolicy
+        try:
+            safety = SafetyPolicy.from_env()
+            max_risk, max_day, max_contracts = float(safety.max_trade_debit), float(safety.max_daily_loss), safety.max_contracts
+        except ValueError:
+            max_risk, max_day, max_contracts = 0.0, 0.0, 0
         return cls(
             sandbox_only=not _envb("ETRADE_ENABLE_TRADING", False),
             require_confirmation=_envb("ETRADE_REQUIRE_CONFIRMATION", True),
-            max_contracts=_envi("TRADE_MAX_CONTRACTS", 10),
-            max_risk_per_trade=_envf("TRADE_MAX_RISK_PER_TRADE", 2000.0),
-            max_daily_loss=_envf("TRADE_MAX_DAILY_LOSS", 1000.0),
+            max_contracts=max_contracts,
+            max_risk_per_trade=max_risk,
+            max_daily_loss=max_day,
             no_new_trades_after_et=os.getenv("TRADE_NO_NEW_AFTER_ET", "11:30"),
             session_open_et=os.getenv("TRADE_ENTRY_START_ET", "09:35"),
             max_spread_pct=_envf("TRADE_MAX_SPREAD_PCT", 12.0),
@@ -163,7 +169,7 @@ def _num(value: Any) -> Optional[float]:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if math.isfinite(number) else None
+    return number if not isinstance(value, bool) and math.isfinite(number) else None
 
 
 def _quote_problems(bid: Any, ask: Any, age: Any, limits: RiskLimits, name: str = "Quote", *,
@@ -230,29 +236,39 @@ def validate_entry(
     # expiration not in the past
     exp = str(contract.get("expiration", ""))
     try:
-        if exp and dt.date.fromisoformat(exp) < (now or dt.datetime.now(EASTERN)).date():
-            reasons.append(f"Contract expired ({exp}).")
+        if not exp or dt.date.fromisoformat(exp) != _as_et(now).date():
+            reasons.append("Exact same-day expiration required.")
+        parsed = osi_mod.parse(contract.get("osi_key") or contract.get("osiKey"))
+        if parsed is None or parsed.root != "SPXW" or parsed.expiration != _as_et(now).date().isoformat():
+            reasons.append("Exact same-day SPXW OSI required.")
     except Exception:
         reasons.append("Contract expiration unparseable.")
 
     # quote integrity
     reasons.extend(osi_mod.mismatches(contract))
     ask = contract.get("ask")
-    reasons.extend(_quote_problems(contract.get("bid"), ask, contract.get("quote_age_seconds"), limits))
+    from engine.point_in_time_691050 import timestamp
+    qstamp = timestamp(contract.get("quote_timestamp"))
+    clock = _as_et(now)
+    quote_age = (clock-qstamp).total_seconds() if qstamp else None
+    reasons.extend(_quote_problems(contract.get("bid"), ask, quote_age, limits))
     spread_pct = contract.get("spread_pct")
+    spread_pct = _num(spread_pct)
     if spread_pct is not None and spread_pct > limits.max_spread_pct:
         reasons.append(f"Reported spread {spread_pct:.1f}% exceeds max {limits.max_spread_pct:.1f}%.")
 
     # quantity / risk sizing
-    if quantity is None or quantity <= 0:
+    if type(quantity) is not int or quantity <= 0:
         reasons.append("Quantity must be a positive integer.")
     elif quantity > limits.max_contracts:
         reasons.append(f"Quantity {quantity} exceeds max {limits.max_contracts} contracts.")
 
     # Risk is the full premium: a 0DTE option can go to zero through its stop.
     entry_premium, stop_premium = _num(entry_premium), _num(stop_premium)
-    if entry_premium is not None and stop_premium is not None and quantity:
+    if entry_premium is not None and stop_premium is not None and type(quantity) is int and quantity > 0:
         trade_risk = entry_premium * 100.0 * quantity
+        if trade_risk > limits.max_daily_loss:
+            reasons.append("Full debit alone exceeds the daily loss ceiling.")
         if entry_premium <= 0 or stop_premium <= 0:
             reasons.append("Entry and stop premium must be above zero.")
         if stop_premium >= entry_premium:
@@ -424,7 +440,7 @@ def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
                            live_trading_enabled: bool = False) -> RiskDecision:
     """Fail-closed validation for defined-risk multi-leg option entries."""
     limits = limits or RiskLimits.from_env()
-    reasons: List[str] = []
+    reasons: List[str] = ["Complex opening risk quarantined in 69.10.50."]
     symbol = str(getattr(intent, "symbol", "") or "").upper()
     qty = int(getattr(intent, "quantity", 0) or 0)
     legs = tuple(getattr(intent, "legs", ()) or ())

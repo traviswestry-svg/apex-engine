@@ -25,6 +25,8 @@ no-persistence, never to a broken pipeline.
 from __future__ import annotations
 
 import datetime as dt
+from zoneinfo import ZoneInfo
+from engine.point_in_time_691050 import timestamp, label_available
 import json
 import os
 import sqlite3
@@ -258,12 +260,13 @@ def load_training_pairs(*, train_sessions: Sequence[str], eval_sessions: Sequenc
     """
     if not _DB_READY:
         return {"train": [], "eval": []}
-    if require_chronological:
-        assert_chronological_split(train_sessions, eval_sessions)
-    else:
-        assert_disjoint_sessions(train_sessions, eval_sessions)
+    if not require_chronological:
+        raise LeakageError("Nonchronological split prohibited")
+    assert_chronological_split(train_sessions, eval_sessions)
+    cutoff = (dt.datetime.combine(dt.date.fromisoformat(min(eval_sessions)), dt.time.min,
+                                  tzinfo=ZoneInfo("America/New_York")) - dt.timedelta(seconds=300)) if eval_sessions else None
 
-    def _load(sess: Sequence[str]) -> List[Dict[str, Any]]:
+    def _load(sess: Sequence[str], training: bool) -> List[Dict[str, Any]]:
         if not sess:
             return []
         out: List[Dict[str, Any]] = []
@@ -273,12 +276,19 @@ def load_training_pairs(*, train_sessions: Sequence[str], eval_sessions: Sequenc
                 q = ",".join("?" * len(chunk))
                 rows = c.execute(
                     f"""SELECT f.sample_id, f.session_date, f.decision_time,
-                               f.features_json, l.labels_json, l.settled_at
+                               f.features_json, l.labels_json, l.settled_at, l.written_at, l.updated_at, f.written_at AS feature_written
                         FROM flow_features f
                         JOIN flow_labels l ON l.sample_id = f.sample_id
                         WHERE f.session_date IN ({q})
                         ORDER BY f.decision_time""", chunk).fetchall()
                 for r in rows:
+                    decision = timestamp(r["decision_time"])
+                    feature_written = timestamp(r["feature_written"])
+                    if decision is None or feature_written is None or feature_written > decision:
+                        continue
+                    if not label_available(r["decision_time"], r["settled_at"], r["written_at"], r["updated_at"],
+                                           cutoff if training else dt.datetime.now(dt.timezone.utc)):
+                        continue
                     out.append({
                         "sample_id": r["sample_id"],
                         "session_date": r["session_date"],
@@ -289,7 +299,7 @@ def load_training_pairs(*, train_sessions: Sequence[str], eval_sessions: Sequenc
                     })
         return out
 
-    return {"train": _load(train_sessions), "eval": _load(eval_sessions)}
+    return {"train": _load(train_sessions, True), "eval": _load(eval_sessions, False)}
 
 
 def unlabelled_samples(session_date: Optional[str] = None) -> List[str]:
@@ -538,9 +548,12 @@ def load_similarity_candidates(*, decision_time: str, ticker: str = "SPX",
     """
     if not _DB_READY or not decision_time:
         return []
-    query_session = str(decision_time)[:10]
-    clauses = ["f.decision_time < ?", "f.ticker = ?", "l.settled_at <= ?"]
-    args: List[Any] = [decision_time, ticker, decision_time]
+    query = timestamp(decision_time)
+    if query is None:
+        return []
+    query_session = query.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    clauses = ["f.ticker = ?"]
+    args: List[Any] = [ticker]
     if prior_sessions_only:
         clauses.append("f.session_date < ?")
         args.append(query_session)
@@ -552,7 +565,7 @@ def load_similarity_candidates(*, decision_time: str, ticker: str = "SPX",
         with _conn() as c:
             rows = c.execute(
                 f"""SELECT f.sample_id, f.session_date, f.ticker, f.decision_time,
-                           f.features_json, l.labels_json, l.settled_at
+                           f.features_json, l.labels_json, l.settled_at, l.written_at, l.updated_at, f.written_at AS feature_written
                     FROM flow_features f
                     JOIN flow_labels l ON l.sample_id=f.sample_id
                     WHERE {' AND '.join(clauses)}
@@ -561,6 +574,8 @@ def load_similarity_candidates(*, decision_time: str, ticker: str = "SPX",
                  "ticker": r["ticker"], "decision_time": r["decision_time"],
                  "features": json.loads(r["features_json"]),
                  "labels": json.loads(r["labels_json"]),
-                 "settled_at": r["settled_at"]} for r in rows]
+                 "settled_at": r["settled_at"]} for r in rows
+                 if label_available(r["decision_time"], r["settled_at"], r["written_at"], r["updated_at"], query)
+                 and timestamp(r["feature_written"]) is not None and timestamp(r["feature_written"]) <= timestamp(r["decision_time"])]
     except Exception:  # pragma: no cover
         return []

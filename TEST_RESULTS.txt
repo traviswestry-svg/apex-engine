@@ -1,0 +1,31 @@
+test_campaign_growth_and_replay (test_apex_69_10_50_integrity.FlowTests.test_campaign_growth_and_replay) ... ok
+test_undated_snapshot_cannot_confirm (test_apex_69_10_50_integrity.FlowTests.test_undated_snapshot_cannot_confirm) ... ok
+test_bar_warmup_stale_and_incomplete (test_apex_69_10_50_integrity.PointInTimeTests.test_bar_warmup_stale_and_incomplete) ... ok
+test_label_purge_revision_and_naive (test_apex_69_10_50_integrity.PointInTimeTests.test_label_purge_revision_and_naive) ... ok
+test_opening_range_requires_provenance_and_close (test_apex_69_10_50_integrity.PointInTimeTests.test_opening_range_requires_provenance_and_close) ... ok
+test_quote_age_only_missing_future_and_explicit (test_apex_69_10_50_integrity.PointInTimeTests.test_quote_age_only_missing_future_and_explicit) ... ok
+test_runtime_no_forged_freshness_or_broker_ledger (test_apex_69_10_50_integrity.PointInTimeTests.test_runtime_no_forged_freshness_or_broker_ledger) ... ok
+test_sqlite_purge_excludes_future_revision (test_apex_69_10_50_integrity.PointInTimeTests.test_sqlite_purge_excludes_future_revision) ... ok
+test_sqlite_signal_grade_not_pnl_and_legacy_excluded (test_apex_69_10_50_integrity.PointInTimeTests.test_sqlite_signal_grade_not_pnl_and_legacy_excluded) ... ok
+test_stop_first_label_and_no_realized_profit (test_apex_69_10_50_integrity.PointInTimeTests.test_stop_first_label_and_no_realized_profit) ... ok
+test_window_complete_no_boundary_bar (test_apex_69_10_50_integrity.PointInTimeTests.test_window_complete_no_boundary_bar) ... ok
+test_bid_ask_fees_and_contract (test_apex_69_10_50_integrity.ReplayTests.test_bid_ask_fees_and_contract) ... ok
+test_missing_exit_and_legacy_pnl (test_apex_69_10_50_integrity.ReplayTests.test_missing_exit_and_legacy_pnl) ... ok
+test_quote_path_gap_is_not_a_win (test_apex_69_10_50_integrity.ReplayTests.test_quote_path_gap_is_not_a_win) ... ok
+test_stop_and_late_exit (test_apex_69_10_50_integrity.ReplayTests.test_stop_and_late_exit) ... ok
+test_invalid_policy (test_apex_69_10_50_integrity.SafetyTests.test_invalid_policy) ... ok
+test_open_and_change_lock_even_if_env_armed (test_apex_69_10_50_integrity.SafetyTests.test_open_and_change_lock_even_if_env_armed) ... ok
+test_remaining_budget (test_apex_69_10_50_integrity.SafetyTests.test_remaining_budget) ... ok
+test_watchdog_clock_and_hold (test_apex_69_10_50_integrity.SafetyTests.test_watchdog_clock_and_hold) ... ok
+test_concurrent_claim_and_status (test_apex_69_10_50_integrity.WebhookTests.test_concurrent_claim_and_status) ... ok
+test_dst_summer_and_winter (test_apex_69_10_50_integrity.WebhookTests.test_dst_summer_and_winter) ... ok
+test_management_never_entry (test_apex_69_10_50_integrity.WebhookTests.test_management_never_entry) ... ok
+test_persist_claim_no_timeout_reclaim_no_retry_after_failure (test_apex_69_10_50_integrity.WebhookTests.test_persist_claim_no_timeout_reclaim_no_retry_after_failure) ... ok
+test_reject_bad_schema_clock_and_session (test_apex_69_10_50_integrity.WebhookTests.test_reject_bad_schema_clock_and_session) ... ok
+test_storage_outage_fails_closed (test_apex_69_10_50_integrity.WebhookTests.test_storage_outage_fails_closed) ... ok
+test_valid_entry_and_alias_dedup (test_apex_69_10_50_integrity.WebhookTests.test_valid_entry_and_alias_dedup) ... ok
+
+----------------------------------------------------------------------
+Ran 26 tests in 0.030s
+
+OK

@@ -1,0 +1,130 @@
+{
+  "release": "69.10.50",
+  "base_archive": "apex-engine-main(20261226-203625).zip",
+  "base_archive_sha256": "7dc1be001441ef0307ffceda0fd51c89babceea2a88c241bd3c5c2d9e7f1a65c",
+  "reported_base_commit": "023a3106a306bf9594cf3ab973057c0d1436291c",
+  "mode": "SHADOW_RESEARCH_ONLY",
+  "opening_authority": false,
+  "files": {
+    "app.py": {
+      "before_sha256": "f7476445a260e75d8bf6c2c211cb133b3e0a460bb7f3d99cbad884f0d3ee2d93",
+      "after_sha256": "0b4e23ee8593c7e1dbadce439d583414f9739684de60dca1455e90486466a759"
+    },
+    "config/apex_capability_registry.yaml": {
+      "before_sha256": "ed34e868b7ab93f6fbf381ee2cfafc7e30c56cc9ae9e3833c50d18468333ef19",
+      "after_sha256": "653e21205f5ec0d76e7f4f46431dd19bab5d0a5692d85a3faf5bcd186caef25f"
+    },
+    "config/apex_release_manifest.json": {
+      "before_sha256": "ed1b818e7d03e6dc5462ca449cf5da1420ade7a4ada24eea92817def07fc6e2a",
+      "after_sha256": "65e7c6b1103cb5f1df4903a0bb7a4fca5bfa16aa0163e29f4c93109e85ebfcd4"
+    },
+    "docs/APEX_SPX_Execution_Trigger_v3.pine": {
+      "before_sha256": "00e6f62a388e34ce5b0af3cbab6420c389f0aaed49245518eed1ec70ea6a9b0f",
+      "after_sha256": "a75d7e6235bc4062ff34c952d18cdc06d9c47c857a6fa05dfe6ef8d8f1328a8b"
+    },
+    "docs/APEX_SPX_Trade_Director_v4.pine": {
+      "before_sha256": "44ffc65bb9e11326aae0082505d2fb04ffe20af1a1c6b9cdb73c433497c9b687",
+      "after_sha256": "a12b6bd7d7d917582639e437c927fda4542e0d3d0d4eff3469f76f0d1d35b5a9"
+    },
+    "engine/brokers/etrade_adapter.py": {
+      "before_sha256": "21544613e1da469dc251956815edf54bf032e3cba6afde0b9d227f147b0d0a63",
+      "after_sha256": "d8231ae214eaf8d2ac4886026e9686bcf206f0c4e066741e2ba3e63904a03426"
+    },
+    "engine/dual_horizon_forecast_integrity.py": {
+      "before_sha256": "fb811b8f15995bcf140c393c7de45437ff3c8ad3dbe8bfff101e68fbedddc5ee",
+      "after_sha256": "a9ec793f0c335272ac68e144e6f7070343eda9c6d766383132284e5384fdfa8c"
+    },
+    "engine/execution/canonical_execution.py": {
+      "before_sha256": "90c12616c79a6d3f548eaef6cf35bca038eb69c74c08d429f06c528e1c53181f",
+      "after_sha256": "1f15d9249084b5eae31b2d49e4a6ddd75c01a1158150fae5bbc5c3a9492b6d40"
+    },
+    "engine/execution/canonical_governance.py": {
+      "before_sha256": "f2966add9798e83ed3c9bda1233832579c55306e8518257a364d5f2785a6318d",
+      "after_sha256": "ba3381a6dd381274a527bd34763be3983086d36f08dcfafe394326e44f53a244"
+    },
+    "engine/execution/order_manager.py": {
+      "before_sha256": "e6b338dcb01fd3d8b707ea069516b48414466deafbde3775e2b58095d83b72c5",
+      "after_sha256": "2947f46ec2b24dc815b36bd497ce88be041e6d7588fb3a6aa7b993f327e171e7"
+    },
+    "engine/execution/point_in_time_replay_691050.py": {
+      "before_sha256": null,
+      "after_sha256": "9c595d2cb87b9ed9fb902a9bcc21b8b82fe7002706926e0f1547c0c22c45c9ab"
+    },
+    "engine/execution/safety_policy_691050.py": {
+      "before_sha256": null,
+      "after_sha256": "cc65e5869877870751f34b1cc75476e071744e819c6b015389332b3c30e8d829"
+    },
+    "engine/execution/safety_state.py": {
+      "before_sha256": "82c48252938ce0b996693cdf212277e0d4d987c8e429f32ec11ae4e4cdf6ece8",
+      "after_sha256": "b3c6cf6b3b146131feab81adefacf7e8a6af2f45cb5281e99ce2dba5b1050e6a"
+    },
+    "engine/execution/trade_audit.py": {
+      "before_sha256": "d37ada91307f19061cba8ce0afd7b18461703e5ae57e717df9b8613b7c0cae91",
+      "after_sha256": "0544b32329a224b17be10d186d54f55303d6232760bcd8e0deebe484996f9362"
+    },
+    "engine/execution/trade_risk_guard.py": {
+      "before_sha256": "75941d972a3cd90d38a1642a20d69275b060b0d941411830682e92c956383631",
+      "after_sha256": "c1616f044d041d8d8282fa9cf1b32a941b3ce5380c487f2d32bb7bd0afed0676"
+    },
+    "engine/execution/trade_routes.py": {
+      "before_sha256": "311289378e2f4a7f431ecfbfa37224d74bf09eb0ed113c2c958bbeac1ffd6085",
+      "after_sha256": "d76964c54ce350fbeedf080e24a2aa84987c0ca4ebabb5d1f073c6b930b1c455"
+    },
+    "engine/execution/traderspost_paper.py": {
+      "before_sha256": "f0d8ec3762602fac6aa32a1dd5fca615759464f1cfd2c7a808ba85ba20f453b9",
+      "after_sha256": "647d3486fab847f785bba9ff2249938a5ba93de52693aaa8d345967acbf3143d"
+    },
+    "engine/feature_store_db.py": {
+      "before_sha256": "5dc56f3ed8bfd925ce45274056e68fa7364692c187daf801ab11524cf428d00e",
+      "after_sha256": "cc06bd6bd609fe1ee15d90759388a4cc10008154822377df8aa02d96c7bde366"
+    },
+    "engine/flow_classifier.py": {
+      "before_sha256": "b024199102131a9856c44f17cb58bb905bd299f67f8b9a3b4cec176ec92e413d",
+      "after_sha256": "bb8aa614ce754f2ab0d79307cf1f22a0216b26d7a220ec71a759f5046837be78"
+    },
+    "engine/flow_confirmation.py": {
+      "before_sha256": "e24f8dcd5c19aa6f1adf34e3a301cb1315db3bc3acfd1dbf7c01cc9943a09efe",
+      "after_sha256": "3df38acd0d36970525dc1c957dd12c41a20aa6a3a52fb454bdc91a0f0e2f883e"
+    },
+    "engine/options/options_data_bus.py": {
+      "before_sha256": "0b7324b6cb91c2b553de8172294107cc14519cf2bd63a2db10aa40823e894687",
+      "after_sha256": "d2b79cb12358b3837e44fd2be7181ba16dd33e3cb22f206916d1eb06e74cde7a"
+    },
+    "engine/outcome_grader.py": {
+      "before_sha256": "088ef6df24e5ea30d5c2ea0c8af8fb08afb4bcf1154e1c74611fc989913fb7e0",
+      "after_sha256": "c2c505f305e941c1797df21284aec259424bff9f53791729a309fe1a65c09776"
+    },
+    "engine/point_in_time_691050.py": {
+      "before_sha256": null,
+      "after_sha256": "3809dde0584eca7ab1dda962d735efb46a3a30286ae641458a42742a44633855"
+    },
+    "engine/quantdata_confirmation_risk_policy.py": {
+      "before_sha256": "143f5f9974ce7fd6eb7cb6d4712e058d5ffe765380d5274d5fab4aac41bfaa43",
+      "after_sha256": "3bac7902d50b2486dc46fc9e20363e5aed6429bd1b6f750a07522fcb813ce0c1"
+    },
+    "engine/quantdata_runtime_context.py": {
+      "before_sha256": "07d68faa4c9502b8ae2d1b1bfc1998fb4f5d56d3661a1276c107eebbd29548dd",
+      "after_sha256": "1e4e24d558262425b1f17df4980d262dc1a38ca0dda5664fc64c52faf27ad9e0"
+    },
+    "engine/release_manager.py": {
+      "before_sha256": "bc8304aabaf757a69f4334248fd9dcb09a375c6ee62ebc06f221ff756c52f645",
+      "after_sha256": "3c41700ad3c51f6565eebe683a339f7e9058b0eccea8cc2a9ae07c3525b790e5"
+    },
+    "engine/tv_webhook_guard.py": {
+      "before_sha256": "dd37194b080459f70dd329fcc0199e0fc0eec24adcd900e532fe2c2a71a0eca6",
+      "after_sha256": "6dccf5cbf9937cc1ed3c48be8e7d0ad71393a9ad8339ba68d78e15bdddcc1212"
+    },
+    "render.yaml": {
+      "before_sha256": "b2d0fa87dd37ad1c7d181d10062e6a3d82c08bc365e9a845f5536000b1addf07",
+      "after_sha256": "52919895aacdcc5c304a6e34375950383a9516e42807e79cbfa781cbf376c574"
+    },
+    "signal_evaluator.py": {
+      "before_sha256": "ecc4b6da9197f4a35fb28ecd134993aaa2de66919901c37f57552086027443b5",
+      "after_sha256": "aee7dc577a63e4abefc980b951a0464c96b5696d09f1804dc170e1e44293623e"
+    },
+    "tests/test_apex_69_10_50_integrity.py": {
+      "before_sha256": null,
+      "after_sha256": "077fe413994de4eb33f85af6fd3d843750b6b6044bea421334a5c6b838bd0201"
+    }
+  }
+}

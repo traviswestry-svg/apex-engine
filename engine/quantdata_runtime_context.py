@@ -11,7 +11,7 @@ import datetime as dt
 import math
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
-VERSION = "69.10.48.2"
+VERSION = "69.10.50"
 SCHEMA_VERSION = "apex.quantdata_runtime_context.v2"
 
 
@@ -48,7 +48,7 @@ def _number(value: Any) -> Optional[float]:
 
 def _integer(value: Any) -> Optional[int]:
     parsed = _number(value)
-    return None if parsed is None else int(parsed)
+    return None if parsed is None or not parsed.is_integer() else int(parsed)
 
 
 def _timestamp(value: Any) -> Optional[dt.datetime]:
@@ -61,7 +61,7 @@ def _timestamp(value: Any) -> Optional[dt.datetime]:
             return None
     else:
         return None
-    return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
+    return None if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
 
 
 def _observed_at(record: Mapping[str, Any], fallback: Optional[Any] = None) -> Optional[str]:
@@ -73,7 +73,7 @@ def _observed_at(record: Mapping[str, Any], fallback: Optional[Any] = None) -> O
 def _diag(source: Optional[str], observed_at: Optional[str], available: bool,
           now: dt.datetime, reason: Optional[str] = None) -> Dict[str, Any]:
     parsed = _timestamp(observed_at)
-    age = None if parsed is None else max(0.0, (now - parsed).total_seconds())
+    age = None if parsed is None else (now - parsed).total_seconds()
     return {"available": bool(available), "source": source,
             "observed_at": observed_at, "age_seconds": None if age is None else round(age, 3),
             "reason": reason if not available else None}
@@ -120,7 +120,7 @@ def build_runtime_context(
         gamma = qd if any(qd.get(k) is not None for k in ("call_wall", "put_wall", "zero_gamma", "net_gex")) else {}
         gamma_path = "quantdata_flow_snapshot" if gamma else None
     gamma = dict(_mapping(gamma))
-    gamma_stamp = _observed_at(gamma, flow_observed_at if gamma_path == "quantdata_flow_snapshot" else scan_stamp)
+    gamma_stamp = _observed_at({k: gamma.get(k) for k in ("observed_at", "as_of", "timestamp")})
     if gamma and gamma_stamp:
         gamma.setdefault("observed_at", gamma_stamp)
 
@@ -134,7 +134,7 @@ def build_runtime_context(
         volatility = {"status": qd_vol} if qd_vol not in (None, "", "UNKNOWN") else {}
         volatility_path = "quantdata_flow_snapshot.volatility" if volatility else None
     volatility = dict(_mapping(volatility))
-    vol_stamp = _observed_at(volatility, flow_observed_at if volatility_path and volatility_path.startswith("quantdata") else scan_stamp)
+    vol_stamp = _observed_at({k: volatility.get(k) for k in ("observed_at", "as_of", "timestamp")})
     if volatility and vol_stamp:
         volatility.setdefault("observed_at", vol_stamp)
 
@@ -193,7 +193,8 @@ def build_runtime_context(
     ), lambda v: _timestamp(v).isoformat() if _timestamp(v) else None)
     risk = {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl,
             "trades_today": trades, "last_trade_at": last_trade}
-    risk_available = proposed is not None and daily_pnl is not None and trades is not None
+    risk["broker_verified"] = False  # no reconciled broker risk ledger in this release
+    risk_available = False
     risk_source = {"proposed_risk": proposed_source, "daily_realized_pnl": pnl_source,
                    "trades_today": trades_source, "last_trade_at": last_trade_source}
 

@@ -8,6 +8,7 @@ injected by app.py so this module stays testable and free of app-level imports.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from typing import Any, Callable, Dict, List, Optional
 
 from engine.execution.broker_interface import OptionContract
@@ -19,7 +20,8 @@ def _f(v: Any) -> Optional[float]:
     try:
         if v is None or v == "":
             return None
-        return float(v)
+        x = float(v)
+        return x if math.isfinite(x) and not isinstance(v, bool) else None
     except Exception:
         return None
 
@@ -37,14 +39,14 @@ def _age_seconds(value: Any, *, now: Optional[dt.datetime] = None) -> Optional[f
     milliseconds, seconds, or an ISO-8601 string.  Age is measured against the
     chain fetch time supplied by the caller so every contract shares one clock.
     """
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return None
     ref = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     try:
         if isinstance(value, str) and not value.strip().replace(".", "", 1).isdigit():
             parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                return None
             ts = parsed.astimezone(dt.timezone.utc).timestamp()
         else:
             raw = float(value)
@@ -57,13 +59,13 @@ def _age_seconds(value: Any, *, now: Optional[dt.datetime] = None) -> Optional[f
                 ts = raw / 1e3
             else:                      # seconds
                 ts = raw
-        return max(0.0, (ref - dt.datetime.fromtimestamp(ts, dt.timezone.utc)).total_seconds())
+        return (ref - dt.datetime.fromtimestamp(ts, dt.timezone.utc)).total_seconds()
     except Exception:
         return None
 
 def _quote_timestamp_iso(value: Any) -> Optional[str]:
     """Normalize the provider quote event timestamp (never use ingestion time)."""
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
         if isinstance(value, str) and not value.strip().replace(".", "", 1).isdigit():
@@ -135,17 +137,11 @@ def normalize_contract(raw: Dict[str, Any], *, symbol: str = "SPX",
     oi = pick("open_interest", "openInterest", "oi", cast=_i)
 
     lq = raw.get("last_quote") or {}
-    event_ts = (raw.get("quote_timestamp") or raw.get("last_updated") or raw.get("sip_timestamp")
+    event_ts = (raw.get("quote_timestamp") or raw.get("sip_timestamp")
                 or lq.get("last_updated") or lq.get("sip_timestamp")
                 or raw.get("quote_time") or raw.get("timeStamp") or raw.get("quoteTime"))
     quote_timestamp = _quote_timestamp_iso(event_ts)
-    q_age = pick("quote_age_seconds", "quoteAge")
-    if q_age is None:
-        lq = raw.get("last_quote") or {}
-        ts = (raw.get("last_updated") or raw.get("sip_timestamp")
-              or lq.get("last_updated") or lq.get("sip_timestamp")
-              or raw.get("quote_time") or raw.get("timeStamp") or raw.get("quoteTime"))
-        q_age = _age_seconds(ts, now=now)
+    q_age = _age_seconds(quote_timestamp, now=now) if quote_timestamp else None
 
     metrics = compute_quote_metrics(bid, ask, volume, oi, q_age)
     exp = str(raw.get("expiration") or raw.get("expiryDate") or raw.get("expiration_date") or "")

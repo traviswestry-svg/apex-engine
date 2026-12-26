@@ -95,7 +95,8 @@ def _last_entry_epoch() -> Optional[float]:
 
 
 def _entries_enabled() -> bool:
-    return os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() == "true"
+    from engine.execution.safety_policy_691050 import OPENING_AUTHORITY
+    return OPENING_AUTHORITY
 
 
 def _need_confirmation(body: Dict[str, Any]) -> bool:
@@ -158,8 +159,10 @@ def register_trade_routes(
     @app.route("/api/paper/traderspost/status")
     def _tp_paper_status():
         return jsonify({"ok": True, "mode": os.getenv("APEX_TRADERSPOST_MODE", "disabled"),
-                        "send_enabled": os.getenv("APEX_TRADERSPOST_SEND_ENABLED", "false").lower() == "true",
-                        "live_etrade_order_routing_enabled": os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() == "true",
+                        "send_enabled": False,
+                        "send_flag_configured": os.getenv("APEX_TRADERSPOST_SEND_ENABLED", "false").lower() == "true",
+                        "live_etrade_order_routing_enabled": _entries_enabled(),
+                        "opening_authority_quarantined": True,
                         "fill_confirmation_supported": False})
 
     def _tp_paper_authorized() -> bool:
@@ -177,7 +180,8 @@ def register_trade_routes(
             "ok": True,
             "authorized": True,
             "mode": os.getenv("APEX_TRADERSPOST_MODE", "disabled"),
-            "send_enabled": os.getenv("APEX_TRADERSPOST_SEND_ENABLED", "false").lower() == "true",
+            "send_enabled": False,
+                        "send_flag_configured": os.getenv("APEX_TRADERSPOST_SEND_ENABLED", "false").lower() == "true",
         }), 200
 
     @app.route("/api/paper/traderspost/readiness", methods=["GET"])

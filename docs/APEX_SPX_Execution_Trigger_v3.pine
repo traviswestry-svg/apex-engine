@@ -52,15 +52,15 @@ showTable = input.bool(true, "Show Status Table", group=groupDisplay)
 // SESSION STATE
 // ─────────────────────────────────────────────────────────────────────────────
 inRTH = not na(time(timeframe.period, rthSession, "America/New_York"))
-newRTH = inRTH and not inRTH[1]
+newRTH = inRTH and (not inRTH[1] or time_tradingday != time_tradingday[1])
 
-etHour = hour(time, "America/New_York")
-etMinute = minute(time, "America/New_York")
+etHour = hour(time_close, "America/New_York")
+etMinute = minute(time_close, "America/New_York")
 etMinutes = etHour * 60 + etMinute
 
 entryStart = entryStartHour * 60 + entryStartMinute
 entryEnd = lastEntryHour * 60 + lastEntryMinute
-entryWindowOpen = inRTH and etMinutes >= entryStart and etMinutes <= entryEnd
+entryWindowOpen = inRTH and etMinutes >= entryStart and etMinutes < entryEnd
 
 // ─────────────────────────────────────────────────────────────────────────────
 // OPENING RANGE
@@ -118,8 +118,8 @@ candleRange = high - low
 candleOK = atrValue > 0 and candleRange <= atrValue * maxCandleATR
 
 // 15-minute higher-timeframe confirmation
-htfFast = request.security(syminfo.tickerid, "15", ta.ema(close, fastLen))
-htfSlow = request.security(syminfo.tickerid, "15", ta.ema(close, slowLen))
+htfFast = request.security(syminfo.tickerid, "15", ta.ema(close, fastLen)[1], lookahead=barmerge.lookahead_on)
+htfSlow = request.security(syminfo.tickerid, "15", ta.ema(close, slowLen)[1], lookahead=barmerge.lookahead_on)
 htfBull = htfFast > htfSlow
 htfBear = htfFast < htfSlow
 
@@ -176,8 +176,8 @@ signalLimitOK = maxSignals == 0 or signalsToday < maxSignals
 rawCall = entryWindowOpen and callFilters and callScore >= minScore
 rawPut = entryWindowOpen and putFilters and putScore >= minScore
 
-callSignal = barstate.isconfirmed and rawCall and not rawCall[1] and cooldownOK and signalLimitOK
-putSignal = barstate.isconfirmed and rawPut and not rawPut[1] and cooldownOK and signalLimitOK
+callSignal = barstate.isconfirmed and rawCall and not rawPut and not rawCall[1] and cooldownOK and signalLimitOK
+putSignal = barstate.isconfirmed and rawPut and not rawCall and not rawPut[1] and cooldownOK and signalLimitOK
 
 if callSignal or putSignal
     lastSignalBar := bar_index
@@ -209,7 +209,7 @@ buildPayload(side, score, reason) =>
     payload += ',"relative_volume":' + str.tostring(relativeVolume, "#.00")
     payload += ',"orb_high":' + str.tostring(nz(orbHigh, 0), "#.00")
     payload += ',"orb_low":' + str.tostring(nz(orbLow, 0), "#.00")
-    payload += ',"bar_time":"' + str.format_time(time, "yyyy-MM-dd HH:mm:ss", "America/New_York") + '"'
+    payload += ',"bar_time":"' + str.tostring(time) + '"'
     payload += "}"
     payload
 

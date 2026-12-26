@@ -37,6 +37,9 @@ def _redact(obj: Any) -> Any:
         return out
     if isinstance(obj, (list, tuple)):
         return [_redact(v) for v in obj]
+    if isinstance(obj, str):
+        from engine.log_redaction import redact
+        return redact(obj)
     return obj
 
 
