@@ -28,12 +28,16 @@ def build_auction_state(
     current_profile: Optional[Dict[str, Any]] = None,
     prior_profile: Optional[Dict[str, Any]] = None,
     previous_day_profile: Optional[Dict[str, Any]] = None,
+    latest_profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Convert volume-profile levels into an auction/market-acceptance read.
 
     This module is intentionally data-honest. If no real volume exists, the
     upstream profile will identify itself as an ACTIVITY profile rather than a
     futures DOM or true volume profile.
+
+    ``current_profile`` supplies the levels. Migration compares ``latest_profile``
+    (or ``current_profile`` when it is not given) with ``prior_profile``.
     """
     cp = _safe_float(current_price)
     profile = current_profile or {}
@@ -47,7 +51,8 @@ def build_auction_state(
     prior_poc = _safe_float(prior_levels.get("poc"))
     prev_poc = _safe_float(prev_day_levels.get("poc"))
 
-    poc_delta = round(poc - prior_poc, 2) if poc is not None and prior_poc is not None else None
+    latest_poc = _safe_float(((latest_profile or {}).get("levels") or {}).get("poc"), poc)
+    poc_delta = round(latest_poc - prior_poc, 2) if latest_poc is not None and prior_poc is not None else None
     poc_migration = _direction(poc_delta, threshold=1.0)
 
     if cp is None or poc is None or vah is None or val is None:
@@ -78,6 +83,8 @@ def build_auction_state(
             narrative += " POC is migrating downward, indicating acceptance of lower prices."
         elif poc_migration == "STABLE":
             narrative += " POC is stable, suggesting a balanced auction."
+        else:
+            narrative += " POC migration is not available yet: too little regular-hours trading."
 
     return {
         "available": bool(profile.get("available")),

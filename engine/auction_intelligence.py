@@ -869,6 +869,7 @@ def build_auction_intelligence(
     prior_profile:   Optional[Dict[str, Any]],
     earlier_poc:     Optional[float],
     current_price:   float,
+    latest_profile:  Optional[Dict[str, Any]] = None,
     flow_bias:       str = "MIXED",
     flow_momentum:   str = "STABLE",
     sweep_count:     int = 0,
@@ -900,6 +901,8 @@ def build_auction_intelligence(
 
     prior_levels = (prior_profile or {}).get("levels") or {}
     prior_poc    = _sf(prior_levels.get("poc"))
+    # Migration compares the two session halves; the levels stay whole-session.
+    latest_poc   = _sf(((latest_profile or {}).get("levels") or {}).get("poc")) or poc
 
     if poc <= 0:
         return {
@@ -920,7 +923,7 @@ def build_auction_intelligence(
 
     # 2. POC Migration (extended)
     poc_mig = build_poc_migration(
-        current_poc=poc, prior_poc=prior_poc, earlier_poc=earlier_poc,
+        current_poc=latest_poc, prior_poc=prior_poc, earlier_poc=earlier_poc,
         current_price=current_price, vah=vah, val=val_, minutes_elapsed=minutes_open,
     )
 
