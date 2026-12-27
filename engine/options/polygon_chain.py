@@ -9,9 +9,10 @@ Pure functions with an injectable `get_json(url, params)` (app.py passes its
 module is decoupled from app.py and unit-testable. Output dicts are shaped for
 options_data_bus.normalize_contract() — no field renaming needed downstream.
 
-SPX index options use underlying_ticker "I:SPX" on Polygon; contract tickers come back
-as O:SPXW... (weeklys / 0DTE) and O:SPX... (AM-settled). Override the underlying via
-POLYGON_OPTIONS_UNDERLYING if ever needed.
+Polygon names an index differently per endpoint: the contract list knows only "SPX"
+("I:SPX" returns nothing), and the chain snapshot carries Greeks and IV only for
+"I:SPX". Callers may pass either form; each request here sends the one it needs.
+Contract tickers come back as O:SPXW... (weeklys / 0DTE) and O:SPX... (AM-settled).
 """
 
 from __future__ import annotations
@@ -21,6 +22,24 @@ from typing import Any, Callable, Dict, List, Optional
 
 _REF_URL = "https://api.polygon.io/v3/reference/options/contracts"
 _SNAP_URL = "https://api.polygon.io/v3/snapshot/options"
+
+
+_INDEX_ROOTS = {"SPX", "XSP", "NDX", "XND", "RUT", "MRUT", "VIX", "DJX", "OEX", "XEO"}
+# Weekly classes are listed under the index itself.
+_WEEKLY_ROOTS = {"SPXW": "SPX", "NDXP": "NDX", "RUTW": "RUT", "VIXW": "VIX"}
+
+
+def _reference_symbol(underlying: str) -> str:
+    """The form the contract list expects: "SPX"."""
+    root = str(underlying or "SPX").strip().upper().lstrip("$").removeprefix("I:")
+    return _WEEKLY_ROOTS.get(root, root)
+
+
+def snapshot_symbol(underlying: str) -> str:
+    """The form the chain snapshot needs for Greeks: "I:SPX"; stocks stay "SPY"."""
+    root = _reference_symbol(underlying)
+    explicit = str(underlying or "").strip().upper().startswith("I:")
+    return f"I:{root}" if explicit or root in _INDEX_ROOTS else root
 
 
 def _today_et_iso() -> str:
@@ -46,7 +65,7 @@ def fetch_expirations(
 ) -> List[str]:
     """Distinct upcoming expiration dates (YYYY-MM-DD, ascending) for SPX options."""
     params = {
-        "underlying_ticker": underlying,
+        "underlying_ticker": _reference_symbol(underlying),
         "contract_type": _ctype(side),
         "expiration_date.gte": _today_et_iso(),
         "expired": "false",
@@ -136,7 +155,7 @@ def fetch_chain(
         params["strike_price.gte"] = int(lo)
         params["strike_price.lte"] = int(hi) + 1
     out: List[Dict[str, Any]] = []
-    data = get_json(f"{_SNAP_URL}/{underlying}", params)
+    data = get_json(f"{_SNAP_URL}/{snapshot_symbol(underlying)}", params)
     pages = 0
     while data:
         for r in (data.get("results") or []):

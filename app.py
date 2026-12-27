@@ -3697,7 +3697,8 @@ def pick_option_contract(ticker: str, direction: str, trader_type: str, price: f
     today = now_et().date()
     exp_gte = (today + dt.timedelta(days=min_dte)).isoformat()
     exp_lte = (today + dt.timedelta(days=max_dte)).isoformat()
-    url = f"https://api.polygon.io/v3/snapshot/options/{ticker}"
+    from engine.options.polygon_chain import snapshot_symbol
+    url = f"https://api.polygon.io/v3/snapshot/options/{snapshot_symbol(ticker)}"
     params = {
         "contract_type": contract_type,
         "expiration_date.gte": exp_gte,
