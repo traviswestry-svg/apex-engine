@@ -23,5 +23,5 @@ def test_non_actionable_is_explicitly_excluded(tmp_path):
 def test_actionable_grades_from_forward_price(tmp_path):
     db=tmp_path/'g.db'; start=datetime.now(timezone.utc)-timedelta(minutes=10)
     s=build_snapshot({'timestamp':start.isoformat(),'session':'RTH','price':7000,'direction':'BULLISH','action':'ENTER','confidence':80},'SPX')
-    record_snapshot(s,db); record_price('SPX',7000,start.isoformat(),db); record_price('SPX',7005,(start+timedelta(seconds=60)).isoformat(),db)
+    record_snapshot(s,db); record_price('SPX',7000,start.isoformat(),db); [record_price('SPX',7002,(start+timedelta(seconds=n)).isoformat(),db) for n in (20,40)]; record_price('SPX',7005,(start+timedelta(seconds=60)).isoformat(),db)
     out=run_grader(db,horizon_seconds=60); assert out['graded']==1; assert readiness(db)['graded_outcomes']==1

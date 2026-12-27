@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import math
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from .auction import poc_direction
+
 VERSION = "12.1.0_INSTITUTIONAL_MARKET_STRUCTURE_ENGINE"
 SEMANTIC_VERSION = "12.1.0"
 
@@ -46,7 +48,7 @@ def _profile_summary(profile: Any, name: str, price: float = 0.0) -> Dict[str, A
             if not vah: vah=max(x[0] for x in parsed)
     width=max(0.0,vah-val)
     location="ABOVE_VALUE" if price and vah and price>vah else "BELOW_VALUE" if price and val and price<val else "IN_VALUE" if price and vah and val else "UNKNOWN"
-    return {"name":name,"available":bool(poc and vah and val),"state":"READY" if poc and vah and val else "PARTIAL","poc":round(poc,2) if poc else None,"vah":round(vah,2) if vah else None,"val":round(val,2) if val else None,"value_width":round(width,2),"price_location":location,"hvn":levels.get("hvn") or [],"lvn":levels.get("lvn") or [],"profile_type":profile.get("profile_type"),"bar_count":profile.get("bar_count")}
+    return {"name":name,"available":bool(poc and vah and val),"state":"READY" if poc and vah and val else "PARTIAL","poc":round(poc,2) if poc else None,"vah":round(vah,2) if vah else None,"val":round(val,2) if val else None,"value_width":round(width,2),"price_location":location,"hvn":levels.get("hvn") or [],"lvn":levels.get("lvn") or [],"profile_type":profile.get("profile_type"),"bar_count":profile.get("bar_count"),"tick_size":profile.get("tick_size")}
 
 
 def build_multi_timeframe_profiles(last: Dict[str, Any]) -> Dict[str, Any]:
@@ -80,7 +82,7 @@ def build_poc_value_migration(last: Dict[str, Any], mtf: Optional[Dict[str, Any]
     explicit=(last.get("auction_intelligence") or {}).get("poc_migration") or (last.get("market_state") or {}).get("poc_migration")
     if cur and prev:
         delta=round(_f(cur.get("poc"))-_f(prev.get("poc")),2); vah_delta=round(_f(cur.get("vah"))-_f(prev.get("vah")),2); val_delta=round(_f(cur.get("val"))-_f(prev.get("val")),2)
-        direction="RISING" if delta>1 else "FALLING" if delta<-1 else "FLAT"
+        direction=poc_direction(prev,cur,cur.get("tick_size")); direction="FLAT" if direction=="STABLE" else direction
         value_direction="RISING" if vah_delta>1 and val_delta>1 else "FALLING" if vah_delta<-1 and val_delta<-1 else "EXPANDING" if vah_delta>0 and val_delta<0 else "CONTRACTING" if vah_delta<0 and val_delta>0 else "MIXED"
         return {"available":True,"poc_direction":direction,"poc_delta":delta,"value_direction":value_direction,"vah_delta":vah_delta,"val_delta":val_delta,"institutional_read":"ACCEPTANCE_HIGHER" if direction=="RISING" and value_direction=="RISING" else "ACCEPTANCE_LOWER" if direction=="FALLING" and value_direction=="FALLING" else "ROTATIONAL_OR_TRANSITIONAL"}
     if explicit:

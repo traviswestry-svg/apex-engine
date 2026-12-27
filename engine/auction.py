@@ -12,14 +12,29 @@ def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
         return default
 
 
-def _direction(delta: Optional[float], threshold: float = 1.0) -> str:
-    if delta is None:
+def poc_direction(prior: Optional[Dict[str, Any]], latest: Optional[Dict[str, Any]],
+                  tick_size: Any = None) -> str:
+    """Whether value moved between two profiles: RISING, FALLING, STABLE or UNKNOWN.
+
+    The busiest price shifts by a few points on any quiet day, so a move counts only
+    when each profile's POC lies outside the other's value area, and by at least two
+    profile steps. That scales with the day's range by itself. Without value areas,
+    only the two-step minimum applies.
+    """
+    a, b = prior or {}, latest or {}
+    old, new = _safe_float(a.get("poc")), _safe_float(b.get("poc"))
+    if not old or not new:
         return "UNKNOWN"
-    if delta >= threshold:
-        return "RISING"
-    if delta <= -threshold:
-        return "FALLING"
-    return "STABLE"
+    if abs(new - old) < 2 * (_safe_float(tick_size) or 1.0):
+        return "STABLE"
+    rising = new > old
+    old_edge = _safe_float(a.get("vah" if rising else "val"))
+    new_edge = _safe_float(b.get("val" if rising else "vah"))
+    if old_edge and (new <= old_edge if rising else new >= old_edge):
+        return "STABLE"
+    if new_edge and (old >= new_edge if rising else old <= new_edge):
+        return "STABLE"
+    return "RISING" if rising else "FALLING"
 
 
 def build_auction_state(
@@ -51,9 +66,10 @@ def build_auction_state(
     prior_poc = _safe_float(prior_levels.get("poc"))
     prev_poc = _safe_float(prev_day_levels.get("poc"))
 
-    latest_poc = _safe_float(((latest_profile or {}).get("levels") or {}).get("poc"), poc)
+    latest_levels = (latest_profile or {}).get("levels") or levels
+    latest_poc = _safe_float(latest_levels.get("poc"))
     poc_delta = round(latest_poc - prior_poc, 2) if latest_poc is not None and prior_poc is not None else None
-    poc_migration = _direction(poc_delta, threshold=1.0)
+    poc_migration = poc_direction(prior_levels, latest_levels, profile.get("tick_size"))
 
     if cp is None or poc is None or vah is None or val is None:
         auction_state = "WAITING_FOR_PROFILE"

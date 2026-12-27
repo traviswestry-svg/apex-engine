@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from .canonical_persistence import connection as canonical_connection
-from .evidence_pipeline import DEFAULT_DB
+from .evidence_pipeline import DEFAULT_DB, price_window_complete
 
 VERSION = "68.6.0"
 SCHEMA_VERSION = "apex.decision_outcome_attribution.v1"
@@ -219,11 +219,18 @@ def grade_pending(path: str | Path = DEFAULT_DB, horizon_seconds: int = DEFAULT_
                     continue
                 end = datetime.fromtimestamp(observed.timestamp() + horizon_seconds, timezone.utc).isoformat()
                 prices = conn.execute(
-                    "SELECT price FROM price_samples WHERE ticker=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at",
+                    "SELECT observed_at,price FROM price_samples WHERE ticker=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at",
                     (row["ticker"], row["captured_at"], end),
                 ).fetchall()
-                if not prices:
+                if not price_window_complete(observed, horizon_seconds, [x["observed_at"] for x in prices]):
                     counts["missing_price"] += 1
+                    if (current - observed).total_seconds() > horizon_seconds + 600:
+                        # Samples are written live, so they are not coming. Close the
+                        # row, or a few hundred of them would block every later one.
+                        conn.execute(
+                            "UPDATE decision_effectiveness_attribution SET status='UNASSESSABLE',horizon_seconds=?,graded_at=?,outcome_json=? WHERE decision_id=?",
+                            (horizon_seconds, current.isoformat(), json.dumps({"reason": "INCOMPLETE_PRICE_WINDOW", "price_sample_count": len(prices)}), row["decision_id"]),
+                        )
                     continue
                 sign = 1.0 if direction == "BULLISH" else -1.0
                 vals = [float(x["price"]) for x in prices]

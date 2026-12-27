@@ -23,10 +23,16 @@ DESIGN NOTES
   those numbers at the current thresholds, so you can re-classify later with
   different thresholds WITHOUT re-marking anything. The raw excursions are the
   durable data.
-- Classification (MFE-based, path-aware):
+- Classification (path-aware):
     WIN     : favorable move reached +WIN_PTS before adverse move reached -LOSS_PTS
     LOSS    : adverse move reached -LOSS_PTS before favorable reached +WIN_PTS
     SCRATCH : neither threshold hit within the window (chop)
+    NO_DATA : the window's bars never became complete; not a result, never counted
+- outcome_pnl is what the simulated trade could have booked: the target on a WIN,
+  the stop (or a worse opening price beyond it) on a LOSS, the last close on a
+  SCRATCH. It is never the best price seen (that is mfe_pts).
+- Every grade stores GRADE_VERSION and its window, and statistics and learning use
+  only grades made by the current rules over the current window.
 - Runs off the existing background scanner cycle (no new scheduler). Every cycle
   it marks any signal that is (a) unscored and (b) at least WINDOW_MIN old.
 
@@ -59,13 +65,18 @@ def _envi(name: str, default: int) -> int:
         return default
 
 
-# 0DTE: a real entry signal should prove itself fast. Default 10-minute window.
-SIGNAL_EVAL_WINDOW_MIN = _envi("SIGNAL_EVAL_WINDOW_MIN", 10)
+# Five minutes: the decision grader's horizon, and how long APEX holds a position.
+SIGNAL_EVAL_WINDOW_MIN = max(1, _envi("SIGNAL_EVAL_WINDOW_MIN", 5))
 # Meaningful SPX move thresholds, in points.
 SIGNAL_EVAL_WIN_PTS = _envf("SIGNAL_EVAL_WIN_PTS", 3.0)
 SIGNAL_EVAL_LOSS_PTS = _envf("SIGNAL_EVAL_LOSS_PTS", 3.0)
 # Small grace so we mark only once enough forward bars almost certainly exist.
 SIGNAL_EVAL_GRACE_MIN = _envi("SIGNAL_EVAL_GRACE_MIN", 1)
+
+# An alert arrives just after the bar that made it closes. Up to this many seconds
+# late, the minute it arrives in still counts as the first minute of the trade.
+ALERT_DELAY_SECONDS = 10
+GRADE_VERSION = "apex.signal_grade.v2"
 
 _EASTERN = None  # injected from app to avoid re-importing tz
 
@@ -140,6 +151,8 @@ def init_signal_eval_db() -> bool:
                     marked_at      TEXT
                     ,learning_synced_at TEXT
                     ,learning_sync_error TEXT
+                    ,grade_version  TEXT               -- rules that produced the outcome
+                    ,window_min     INTEGER            -- minutes graded
                 );
                 """
             )
@@ -150,6 +163,10 @@ def init_signal_eval_db() -> bool:
                 c.execute("ALTER TABLE pine_signals ADD COLUMN learning_synced_at TEXT")
             if "learning_sync_error" not in cols:
                 c.execute("ALTER TABLE pine_signals ADD COLUMN learning_sync_error TEXT")
+            if "grade_version" not in cols:
+                c.execute("ALTER TABLE pine_signals ADD COLUMN grade_version TEXT")
+            if "window_min" not in cols:
+                c.execute("ALTER TABLE pine_signals ADD COLUMN window_min INTEGER")
         return True
     except Exception as e:  # pragma: no cover - defensive
         print(f"signal_evaluator: init failed: {e}", flush=True)
@@ -245,16 +262,20 @@ def _excursions(entry_price: float, side: str,
 
 
 def _classify_pathaware(entry_price: float, side: str,
-                        fwd_bars: List[Dict[str, Any]]) -> Tuple[str, float, float]:
+                        fwd_bars: List[Dict[str, Any]]) -> Tuple[str, float, float, float]:
     """Path-aware WIN/LOSS/SCRATCH: which threshold was hit FIRST, bar by bar.
 
-    Returns (label, mfe_pts, mae_pts). mfe/mae are the full-window excursions
-    (durable data); the label reflects which threshold was crossed first.
+    Returns (label, mfe_pts, mae_pts, pnl_pts). mfe/mae are the full-window
+    excursions (durable data); the label reflects which threshold was crossed
+    first, and pnl is where the simulated trade got out.
     """
     is_call = str(side).upper() == "CALL"
     win_t = SIGNAL_EVAL_WIN_PTS
     loss_t = SIGNAL_EVAL_LOSS_PTS
+    sign = 1 if is_call else -1
     label = "SCRATCH"
+    last = _num(fwd_bars[-1].get("c")) if fwd_bars else None
+    pnl = (last - entry_price) * sign if last is not None else 0.0
     for b in fwd_bars:
         h = _num(b.get("h"))
         l = _num(b.get("l"))
@@ -273,12 +294,35 @@ def _classify_pathaware(entry_price: float, side: str,
         hit_fav = fav >= win_t
         if hit_adv:
             label = "LOSS"
+            opened = _num(b.get("o"))
+            pnl = min(-loss_t, (opened - entry_price) * sign if opened is not None else -loss_t)
             break
         if hit_fav:
             label = "WIN"
+            pnl = win_t
             break
     mfe, mae = _excursions(entry_price, side, fwd_bars)
-    return (label, mfe, mae)
+    return (label, mfe, mae, round(pnl, 2))
+
+
+def _window_bars(received: dt.datetime, bars: List[Dict[str, Any]],
+                 minutes: int) -> Tuple[List[Dict[str, Any]], dt.datetime]:
+    """The 1-minute bars of the trade's window, in order, and when the window ends.
+
+    A bar that opens as the window ends belongs to the next minute, so it is out.
+    """
+    start = received.replace(second=0, microsecond=0)
+    if (received - start).total_seconds() > ALERT_DELAY_SECONDS:
+        start += dt.timedelta(minutes=1)
+    end = start + dt.timedelta(minutes=minutes)
+    start_ms, end_ms = start.timestamp() * 1000, end.timestamp() * 1000
+    by_minute = {}
+    for b in bars:
+        t = _num(b.get("t"))
+        if (t is not None and start_ms <= t < end_ms
+                and all(_num(b.get(k)) is not None for k in "hlc")):
+            by_minute[int(t // 60000)] = b
+    return [by_minute[m] for m in sorted(by_minute)], end
 
 
 def mark_due_signals(
@@ -293,9 +337,8 @@ def mark_due_signals(
     is an optional callback to sync the in-memory log.
     """
     now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
-    window = dt.timedelta(minutes=SIGNAL_EVAL_WINDOW_MIN)
+    window = SIGNAL_EVAL_WINDOW_MIN
     grace = dt.timedelta(minutes=SIGNAL_EVAL_GRACE_MIN)
-    due_before = now_utc - window - grace
 
     _ensure_ready()
     try:
@@ -316,12 +359,12 @@ def mark_due_signals(
 
     for r in rows:
         recv = _parse_iso_utc(r["received_at"])
-        if not recv or recv > due_before:
+        if not recv or now_utc < _window_bars(recv, [], window)[1] + grace:
             continue  # not old enough yet
         entry = _num(r["entry_price"])
-        if entry is None or entry <= 0:
-            _persist_outcome(r["received_at"], "SCRATCH", 0.0, 0.0,
-                             "No entry price on signal — cannot score.", on_marked)
+        if entry is None or entry <= 0 or str(r["signal"]).upper() not in ("CALL", "PUT"):
+            _persist_outcome(r["received_at"], "NO_DATA", None, None,
+                             "No entry price or direction on signal — cannot score.", on_marked)
             marked += 1
             continue
 
@@ -332,28 +375,18 @@ def mark_due_signals(
             except Exception as e:
                 print(f"signal_evaluator: bar fetch failed for {ticker}: {e}", flush=True)
                 bars_cache[ticker] = []
-        allbars = bars_cache[ticker]
+        fwd, _ = _window_bars(recv, bars_cache[ticker], window)
 
-        start_ms = int(recv.timestamp() * 1000)
-        end_ms = int((recv + window).timestamp() * 1000)
-        fwd = []
-        for b in allbars:
-            t = _num(b.get("t"))
-            if t is not None and start_ms <= t <= end_ms:
-                fwd.append(b)
-
-        if not fwd:
-            # Bars for that window not available (data gap). Leave unscored so a
-            # later pass can retry once Polygon backfills — UNLESS the window is
-            # very stale (>1 day), in which case mark NO_DATA to stop retrying.
+        if len(fwd) < window:
+            # A missing minute could hide the stop, so an incomplete window has no
+            # result. Retry for a day in case the provider backfills, then give up.
             if recv < now_utc - dt.timedelta(days=1):
-                _persist_outcome(r["received_at"], "SCRATCH", 0.0, 0.0,
-                                 "No forward bars available for window (stale).", on_marked)
+                _persist_outcome(r["received_at"], "NO_DATA", None, None,
+                                 f"Only {len(fwd)} of {window} one-minute bars available.", on_marked)
                 marked += 1
             continue
 
-        label, mfe, mae = _classify_pathaware(entry, r["signal"], fwd)
-        pnl = mfe if label == "WIN" else (mae if label == "LOSS" else 0.0)
+        label, mfe, mae, pnl = _classify_pathaware(entry, r["signal"], fwd)
         notes = (f"MFE {mfe:+.2f} / MAE {mae:+.2f} pts over {SIGNAL_EVAL_WINDOW_MIN}m "
                  f"(win≥{SIGNAL_EVAL_WIN_PTS}, loss≥{SIGNAL_EVAL_LOSS_PTS}); {len(fwd)} bars.")
         _persist_outcome(r["received_at"], label, mfe, mae, notes, on_marked, pnl=pnl)
@@ -362,19 +395,18 @@ def mark_due_signals(
     return marked
 
 
-def _persist_outcome(received_at: str, label: str, mfe: float, mae: float,
+def _persist_outcome(received_at: str, label: str, mfe: Optional[float], mae: Optional[float],
                      notes: str, on_marked: Optional[Callable[[str, Dict[str, Any]], None]],
                      pnl: Optional[float] = None) -> None:
-    if pnl is None:
-        pnl = mfe if label == "WIN" else (mae if label == "LOSS" else 0.0)
     marked_at = dt.datetime.now(dt.timezone.utc).isoformat()
     try:
         with _conn() as c:
             c.execute(
                 """UPDATE pine_signals
-                   SET outcome=?, mfe_pts=?, mae_pts=?, outcome_pnl=?, outcome_notes=?, marked_at=?
+                   SET outcome=?, mfe_pts=?, mae_pts=?, outcome_pnl=?, outcome_notes=?, marked_at=?,
+                       grade_version=?, window_min=?
                    WHERE received_at=?""",
-                (label, mfe, mae, pnl, notes, marked_at, received_at),
+                (label, mfe, mae, pnl, notes, marked_at, GRADE_VERSION, SIGNAL_EVAL_WINDOW_MIN, received_at),
             )
     except Exception as e:  # pragma: no cover
         print(f"signal_evaluator: persist failed: {e}", flush=True)
@@ -403,8 +435,9 @@ def sync_completed_to_learning(limit: int = 200) -> Dict[str, int]:
     with _conn() as c:
         rows = c.execute(
             """SELECT * FROM pine_signals
-               WHERE outcome IS NOT NULL AND learning_synced_at IS NULL
-               ORDER BY received_at ASC LIMIT ?""", (max(1, min(int(limit), 1000)),)
+               WHERE outcome IN ('WIN','LOSS','SCRATCH') AND outcome_pnl IS NOT NULL
+                 AND grade_version=? AND learning_synced_at IS NULL
+               ORDER BY received_at ASC LIMIT ?""", (GRADE_VERSION, max(1, min(int(limit), 1000)))
         ).fetchall()
     synced = failed = 0
     for r in rows:
@@ -426,9 +459,10 @@ def sync_completed_to_learning(limit: int = 200) -> Dict[str, int]:
                 "trade_id": trade_id, "realized_pnl": pnl,
                 "r_multiple": pnl / max(SIGNAL_EVAL_LOSS_PTS, 0.01),
                 "mfe": r["mfe_pts"], "mae": r["mae_pts"],
-                "duration_minutes": SIGNAL_EVAL_WINDOW_MIN,
+                "duration_minutes": r["window_min"],
                 "closed_at": r["marked_at"], "exit_reason": "AUTO_EVALUATION_WINDOW",
                 "source": "SIMULATED_TRIGGER_TRADE",
+                "grade_version": r["grade_version"],
                 "notes": r["outcome_notes"],
             })
             with _conn() as c:
@@ -445,8 +479,13 @@ def sync_completed_to_learning(limit: int = 200) -> Dict[str, int]:
 
 # ── Reporting ───────────────────────────────────────────────────────────────
 def scorecard(system: Optional[str] = None) -> Dict[str, Any]:
-    """Aggregate win/loss stats. Optionally filter to one system (e.g. PINE_APEX_OS_v1)."""
-    q = "SELECT outcome, mfe_pts, mae_pts, apex_ici FROM pine_signals WHERE outcome IS NOT NULL"
+    """Aggregate win/loss stats. Optionally filter to one system (e.g. PINE_APEX_OS_v1).
+
+    Counts only grades made by the current rules over the current window; the rest
+    are reported as ``excluded`` instead of being mixed in.
+    """
+    q = ("SELECT outcome, mfe_pts, mae_pts, outcome_pnl, apex_ici, grade_version, window_min "
+         "FROM pine_signals WHERE outcome IS NOT NULL")
     params: List[Any] = []
     if system:
         q += " AND system=?"
@@ -458,9 +497,15 @@ def scorecard(system: Optional[str] = None) -> Dict[str, Any]:
     except Exception as e:  # pragma: no cover
         return {"ok": False, "error": str(e)}
 
+    current = [r for r in rows if r["grade_version"] == GRADE_VERSION
+               and r["window_min"] == SIGNAL_EVAL_WINDOW_MIN]
+    basis = {"window_minutes": SIGNAL_EVAL_WINDOW_MIN, "grade_version": GRADE_VERSION,
+             "excluded": {"older_rules_or_window": len(rows) - len(current),
+                          "no_data": sum(1 for r in current if r["outcome"] == "NO_DATA")}}
+    rows = [r for r in current if r["outcome"] != "NO_DATA"]
     n = len(rows)
     if n == 0:
-        return {"ok": True, "n": 0, "note": "No scored signals yet."}
+        return {"ok": True, "n": 0, "note": "No scored signals yet.", **basis}
     wins = sum(1 for r in rows if r["outcome"] == "WIN")
     losses = sum(1 for r in rows if r["outcome"] == "LOSS")
     scratches = n - wins - losses
@@ -478,11 +523,13 @@ def scorecard(system: Optional[str] = None) -> Dict[str, Any]:
         "scratches": scratches,
         "win_rate_decisive": round(100 * wins / decisive, 1) if decisive else None,
         "win_rate_all": round(100 * wins / n, 1),
+        "avg_pnl_pts": round(sum((r["outcome_pnl"] or 0) for r in rows) / n, 2),
         "avg_mfe_pts": avg_mfe,
         "avg_mae_pts": avg_mae,
         "mean_ici_winners": round(sum(win_ici) / len(win_ici), 1) if win_ici else None,
         "mean_ici_losers": round(sum(loss_ici) / len(loss_ici), 1) if loss_ici else None,
         "system": system or "ALL",
+        **basis,
     }
 
 
@@ -542,7 +589,8 @@ def recent_signals(limit: int = 50) -> List[Dict[str, Any]]:
             "bar_time":       None,
             # Outcome (graded by mark_due_signals).
             "outcome":        r["outcome"],
-            "outcome_pnl":    r["outcome_pnl"] if "outcome_pnl" in k else None,
+            # Older grades stored the best price seen here, not the trade's result.
+            "outcome_pnl":    r["outcome_pnl"] if "grade_version" in k and r["grade_version"] else None,
             "outcome_notes":  r["outcome_notes"] if "outcome_notes" in k else None,
             "mfe_pts":        r["mfe_pts"] if "mfe_pts" in k else None,
             "mae_pts":        r["mae_pts"] if "mae_pts" in k else None,

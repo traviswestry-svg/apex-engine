@@ -129,6 +129,16 @@ def record_snapshot(snapshot: Mapping[str,Any], path: str|Path=DEFAULT_DB)->bool
    except Exception:
     pass  # Evidence receipt must never change decision or execution authority.
   return inserted
+def price_window_complete(start: datetime, horizon_seconds: int, observed: list[str]) -> bool:
+ """Whether price samples cover the window well enough to grade it.
+
+ No gap may exceed 40% of the horizon, and the last sample must fall in its final
+ 20% (with floors of 30s and 15s, about one or two sampling cycles).
+ """
+ times=[(datetime.fromisoformat(str(x).replace('Z','+00:00'))-start).total_seconds() for x in observed]
+ if not times: return False
+ gap=max(30.0,horizon_seconds*0.4); tail=max(15.0,horizon_seconds*0.2)
+ return horizon_seconds-times[-1]<=tail and all(b-a<=gap for a,b in zip([0.0,*times],times))
 def record_price(ticker:str, price:Any, observed_at:str|None=None,path: str|Path=DEFAULT_DB)->bool:
  try: p=float(price)
  except (TypeError,ValueError): return False

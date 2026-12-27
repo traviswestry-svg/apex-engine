@@ -6,9 +6,9 @@ from engine.flow_confirmation import FlowConfirmationTracker, market_snapshot, s
 ET = ZoneInfo("America/New_York")
 
 
-def _event(eid, delta=0.4, agg="BUY"):
+def _event(eid, delta=0.4, agg="BUY", at="10:00:00", expiration=None):
     return {"event_id": eid, "execution_aggression": agg,
-            "observable_facts": {"delta": delta, "contracts": 10}}
+            "observable_facts": {"delta": delta, "contracts": 10, "time_et": at, "expiration": expiration}}
 
 
 def _cluster():
@@ -37,10 +37,10 @@ def test_tracker_wires_30s_2m_price_es_delta_and_liquidity():
     first = tr.observe([_cluster()], events, b)[0]
     assert first["flow_authenticity"]["state"].endswith("PENDING_CONFIRMATION")
 
-    # New flow has more positive signed delta at 30 seconds.
-    events["e1"] = _event("e1", .5)
+    # More buying follows the cluster.
+    events["e2"] = _event("e2", .5, at="10:00:20")
     tr.observe([_cluster()], events, dict(b, observed_at_et_seconds=36031, spx_price=6001))[0]
-    events["e1"] = _event("e1", .6)
+    events["e3"] = _event("e3", .6, at="10:01:40")
     final = tr.observe([_cluster()], events, dict(b, observed_at_et_seconds=36121,
                        spx_price=6002, es_price=6012, liquidity_score=84))[0]
     c = final["post_cluster_confirmation"]["confirmation"]

@@ -180,6 +180,7 @@ def archive_learning_record(context: Mapping[str, Any], outcome: Mapping[str, An
         "duration_minutes": duration, "exit_reason": outcome.get("exit_reason"),
         "exit_price": outcome.get("exit_price"), "notes": str(outcome.get("notes") or "").strip(),
         "source": str(outcome.get("source") or "USER_CONFIRMED"),
+        **({"grade_version": outcome["grade_version"]} if outcome.get("grade_version") else {}),
     }
     learning_context = {**quality, "what_worked": outcome.get("what_worked") or [], "what_failed": outcome.get("what_failed") or [], "improvement": outcome.get("improvement") or []}
     values = (
@@ -235,9 +236,18 @@ def get_learning_record(trade_id: str) -> Optional[Dict[str, Any]]:
 
 
 def learning_history(limit: int = 100) -> List[Dict[str, Any]]:
+    """Completed trades, newest first.
+
+    Simulated signal results without a grade version recorded the best price seen
+    as profit, so they stay in the ledger but are never learned from.
+    """
     limit = max(1, min(1000, int(limit)))
     with _connect() as conn:
-        rows = conn.execute("SELECT * FROM institutional_learning_ledger ORDER BY closed_at DESC LIMIT ?", (limit,)).fetchall()
+        rows = conn.execute(
+            """SELECT * FROM institutional_learning_ledger
+               WHERE NOT (instr(outcome_context_json, '"source":"SIMULATED_TRIGGER_TRADE"') > 0
+                          AND instr(outcome_context_json, '"grade_version":') = 0)
+               ORDER BY closed_at DESC LIMIT ?""", (limit,)).fetchall()
     return [_decode(row) for row in rows]
 
 

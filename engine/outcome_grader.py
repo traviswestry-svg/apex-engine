@@ -4,7 +4,7 @@ import json, os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from engine.evidence_pipeline import _connect, DEFAULT_DB, readiness
+from engine.evidence_pipeline import _connect, DEFAULT_DB, price_window_complete, readiness
 from engine.canonical_persistence import connection as canonical_connection
 VERSION='69.10.14'; SCHEMA_VERSION='apex.outcome_grader.v3'; DEFAULT_HORIZON=int(os.getenv('APEX_GRADING_HORIZON_SECONDS','300'))
 def _dt(v): return datetime.fromisoformat(str(v).replace('Z','+00:00'))
@@ -48,8 +48,9 @@ def run_grader(path: str|Path=DEFAULT_DB,horizon_seconds:int=DEFAULT_HORIZON,lim
      c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'EXCLUDED',reason,horizon_seconds,json.dumps({'reason':reason,'gamma_evidence':_decision_time_gamma(r)}))); c.execute("UPDATE decisions SET status='EXCLUDED' WHERE decision_id=?",(did,)); counts['excluded']+=1; continue
     end=(observed.timestamp()+horizon_seconds)
     prices=c.execute("SELECT observed_at,price FROM price_samples WHERE ticker=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at",(r['ticker'],r['observed_at'],datetime.fromtimestamp(end,timezone.utc).isoformat())).fetchall()
-    if not prices:
-     c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'EXCLUDED','MISSING_FORWARD_PRICE',horizon_seconds,json.dumps({'reason':'MISSING_FORWARD_PRICE','gamma_evidence':_decision_time_gamma(r)}))); c.execute("UPDATE decisions SET status='EXCLUDED' WHERE decision_id=?",(did,)); counts['excluded']+=1; continue
+    if not price_window_complete(observed,horizon_seconds,[x['observed_at'] for x in prices]):
+     missing='INCOMPLETE_PRICE_WINDOW' if prices else 'MISSING_FORWARD_PRICE'
+     c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'EXCLUDED',missing,horizon_seconds,json.dumps({'reason':missing,'price_sample_count':len(prices),'gamma_evidence':_decision_time_gamma(r)}))); c.execute("UPDATE decisions SET status='EXCLUDED' WHERE decision_id=?",(did,)); counts['excluded']+=1; continue
     entry=float(r['entry_price']); vals=[float(x['price']) for x in prices]; final_row=prices[-1]; final=float(final_row['price']); bullish=str(r['direction']).upper()=='BULLISH'; move=(final-entry)*(1 if bullish else -1); mfe=max((p-entry)*(1 if bullish else -1) for p in vals); mae=min((p-entry)*(1 if bullish else -1) for p in vals); won=move>0
     outcome={'won':won,'direction_correct':won,'entry_price':entry,'forward_price':final,'forward_observed_at':final_row['observed_at'],'directional_move':round(move,4),'mfe':round(mfe,4),'mae':round(mae,4),'horizon_seconds':horizon_seconds,'window_start_at':r['observed_at'],'window_end_at':datetime.fromtimestamp(end,timezone.utc).isoformat(),'price_sample_count':len(prices),'price_query_window_enforced':True,'gamma_evidence':_decision_time_gamma(r)}
     c.execute("INSERT OR IGNORE INTO grading_results(decision_id,graded_at,status,exclusion_reason,horizon_seconds,outcome_json) VALUES(?,?,?,?,?,?)",(did,now.isoformat(),'GRADED',None,horizon_seconds,json.dumps(outcome))); c.execute("UPDATE decisions SET status='GRADED' WHERE decision_id=?",(did,)); counts['graded']+=1
