@@ -6,9 +6,9 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = (ROOT / "app.py").read_text()
 
 def test_signal_integrity_guard_remains_wired():
-    assert "from engine.signal_integrity_guard import evaluate_signal_thresholds, finite_number" in APP
-    assert "reason, level, missing = evaluate_signal_thresholds(" in APP
-    assert "threshold_resolution=ABSTAIN" in APP
+    from engine import signal_integrity_guard, trade_grading
+    assert trade_grading.number is signal_integrity_guard.finite_number
+    assert "trade_grading.grade(entry, row[\"direction\"], window)" in APP
 
 def test_volume_profile_timing_remains_wired():
     assert "volume_profile duration_ms=" in APP

@@ -4799,7 +4799,7 @@ async function loadEdgeStats() {
     set('execAvgMae', s.avg_mae_r != null ? s.avg_mae_r.toFixed(2) + 'R' : '—');
     set('execSample', s.n_resolved != null ? s.n_resolved : '—');
     if (note) note.textContent = enough
-      ? `Measured from ${s.n_resolved} realized trades · avg outcome ${s.avg_outcome_r != null ? s.avg_outcome_r.toFixed(2) + 'R' : '—'} · ${s.wins}W / ${s.losses}L / ${s.expired} expired.`
+      ? `Measured from ${s.n_resolved} realized trades · avg outcome ${s.avg_outcome_r != null ? s.avg_outcome_r.toFixed(2) + 'R' : '—'} · ${s.wins}W / ${s.losses}L after costs.`
       : `Early sample (${s.n_resolved} trades) — directional, not yet statistically settled. Treat as provisional until ~${s.min_sample_for_confidence}.`;
     if (card) card.classList.toggle('exec-pending', !enough);
   } catch (e) { /* leave pending state on error */ }

@@ -28,6 +28,9 @@ import os
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
+from engine import trade_grading
+from engine.evidence_pipeline import price_window_complete
+
 from .store import _connect, init_store  # reuse the same DB path + WAL connection
 
 
@@ -40,8 +43,7 @@ def _envf(name: str, default: float) -> float:
 
 
 HORIZON_S = _envf("DIRECTOR_EVAL_HORIZON_S", 300.0)      # forward window per directive
-MIN_MATURITY_S = _envf("DIRECTOR_EVAL_MATURITY_S", 300.0)  # row must be this old to score
-MIN_SAMPLES = int(_envf("DIRECTOR_EVAL_MIN_SAMPLES", 2))   # forward rows needed to score
+MIN_MATURITY_S = max(HORIZON_S, _envf("DIRECTOR_EVAL_MATURITY_S", 300.0))  # row must be this old to score
 
 # favorable move worth "a lot" for a 0DTE SPX scalp, in index points
 BIG_MOVE_PTS = _envf("DIRECTOR_EVAL_BIG_MOVE_PTS", 3.0)
@@ -89,10 +91,13 @@ def init_evaluator() -> bool:
                     classification TEXT,
                     pnl_proxy_pts  REAL,
                     detail         TEXT,
-                    scored_at      TEXT
+                    scored_at      TEXT,
+                    grade_rules    TEXT
                 )
                 """
             )
+            if "grade_rules" not in {r[1] for r in conn.execute("PRAGMA table_info(director_outcomes)")}:
+                conn.execute("ALTER TABLE director_outcomes ADD COLUMN grade_rules TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_do_symbol_ts ON director_outcomes(symbol, ts);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_do_family ON director_outcomes(symbol, family);")
             conn.commit()
@@ -233,7 +238,10 @@ def score_directive(row: Dict[str, Any], forward: List[Dict[str, Any]]) -> Optio
         fwd.append((t, m))
     fwd.sort(key=lambda x: x[0])
 
-    if len(fwd) < MIN_SAMPLES:
+    # A gap could hide the move that decides the grade.
+    start = dt.datetime.fromtimestamp(base_ts, dt.timezone.utc)
+    if not price_window_complete(start, int(HORIZON_S), [
+            dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat() for t, _ in fwd]):
         return None
 
     # favorable-signed excursions across the window (need a side to be meaningful)
@@ -279,7 +287,12 @@ def score_directive(row: Dict[str, Any], forward: List[Dict[str, Any]]) -> Optio
         else:
             cls = "MARGINAL_ENTRY"; ev.append(f"Mixed follow-through (mfe {mfe}, mae {mae}).")
         score = _clamp(score)
-        correct = 1 if score >= 60 else 0
+        # An entry is right when the trade makes money after costs, as in every grader.
+        if side in ("CALL", "PUT"):
+            result = trade_grading.grade(base_mark, side, [m for _, m in fwd])
+            correct = int(result["won"])
+            net = round(result["net_points"], 3)
+            ev.append(f"{result['exit_reason']}: {net:+} pts after costs.")
 
     # ── HOLD ─────────────────────────────────────────────────────────────────
     elif fam == "HOLD":
@@ -384,16 +397,17 @@ def backfill_outcomes(symbol: str = "SPX", limit: int = 5000) -> Dict[str, Any]:
                 """
                 SELECT d.* FROM director_directives d
                 LEFT JOIN director_outcomes o ON o.directive_id = d.id
-                WHERE d.symbol = ? AND o.id IS NULL AND d.ts <= ?
+                WHERE d.symbol = ? AND (o.id IS NULL OR o.grade_rules IS NOT ?) AND d.ts <= ?
                 ORDER BY d.id ASC LIMIT ?
                 """,
-                (symbol, cutoff_iso, int(limit)),
+                (symbol, trade_grading.RULES, cutoff_iso, int(limit)),
             ).fetchall()
             rows = [dict(r) for r in rows]
 
             for r in rows:
                 base_ts = _epoch(r.get("ts"))
                 if base_ts is None:
+                    _persist_unscorable(conn, r)
                     skipped += 1
                     continue
                 fwd = conn.execute(
@@ -407,6 +421,9 @@ def backfill_outcomes(symbol: str = "SPX", limit: int = 5000) -> Dict[str, Any]:
                 ).fetchall()
                 card = score_directive(r, [dict(x) for x in fwd])
                 if not card:
+                    # Marks are written live, so more are not coming. Close the row,
+                    # or enough of them would block every later one.
+                    _persist_unscorable(conn, r)
                     skipped += 1
                     continue
                 _persist(conn, card)
@@ -419,14 +436,23 @@ def backfill_outcomes(symbol: str = "SPX", limit: int = 5000) -> Dict[str, Any]:
             "horizon_s": HORIZON_S, "maturity_s": MIN_MATURITY_S}
 
 
+def _persist_unscorable(conn, row: Dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO director_outcomes (directive_id, symbol, ts, directive, family, side, actionable, "
+        "classification, scored_at, grade_rules) VALUES (?,?,?,?,?,?,0,'NO_DATA',?,?)",
+        (row.get("id"), row.get("symbol"), row.get("ts"), row.get("directive"), _family(row.get("directive") or ""),
+         row.get("side"), dt.datetime.now(dt.timezone.utc).isoformat(), trade_grading.RULES))
+    conn.execute("UPDATE director_directives SET outcome='NO_DATA', outcome_pnl=NULL WHERE id=?", (row.get("id"),))
+
+
 def _persist(conn, card: Dict[str, Any]) -> None:
     conn.execute(
         """
         INSERT OR REPLACE INTO director_outcomes (
             directive_id, symbol, ts, directive, family, side, trade_type, confidence,
             mark_price, fwd_30s, fwd_60s, fwd_180s, fwd_300s, mfe, mae, horizon_s,
-            samples, score, correct, actionable, classification, pnl_proxy_pts, detail, scored_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            samples, score, correct, actionable, classification, pnl_proxy_pts, detail, scored_at, grade_rules
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             card["directive_id"], card["symbol"], card["ts"], card["directive"], card["family"],
@@ -435,7 +461,7 @@ def _persist(conn, card: Dict[str, Any]) -> None:
             card["mfe"], card["mae"], card["horizon_s"], card["samples"], card["score"],
             card["correct"], card["actionable"], card["classification"], card["pnl_proxy_pts"],
             json.dumps(card["detail"])[:8000],
-            dt.datetime.now(dt.timezone.utc).isoformat(),
+            dt.datetime.now(dt.timezone.utc).isoformat(), trade_grading.RULES,
         ),
     )
     # mirror a quick-glance summary onto the directive row's reserved columns
@@ -458,88 +484,51 @@ def scorecard(symbol: str = "SPX") -> Dict[str, Any]:
         with _LOCK:
             conn = _connect()
             conn.row_factory = sqlite3.Row
-
-            fam_rows = conn.execute(
-                """
-                SELECT family, COUNT(*) n, AVG(score) avg_score,
-                       AVG(CASE WHEN correct IS NOT NULL THEN correct END) accuracy,
-                       AVG(pnl_proxy_pts) avg_pnl_pts
-                FROM director_outcomes
-                WHERE symbol = ? AND actionable = 1
-                GROUP BY family ORDER BY family
-                """,
-                (symbol,),
-            ).fetchall()
-            families = {r["family"]: {"n": r["n"],
-                                      "avg_score": round(r["avg_score"] or 0, 1),
-                                      "accuracy": round((r["accuracy"] or 0) * 100, 1),
-                                      "avg_pnl_pts": round(r["avg_pnl_pts"] or 0, 2)}
-                        for r in fam_rows}
-
-            prem = conn.execute(
-                """SELECT
-                     SUM(CASE WHEN classification='PREMATURE_EXIT' THEN 1 ELSE 0 END) prem,
-                     SUM(CASE WHEN family='EXIT' THEN 1 ELSE 0 END) exits
-                   FROM director_outcomes WHERE symbol = ?""",
-                (symbol,),
-            ).fetchone()
-            exits = prem["exits"] or 0
-            premature_exit_rate = round(100.0 * (prem["prem"] or 0) / exits, 1) if exits else 0.0
-
-            cal_rows = conn.execute(
-                """
-                SELECT
-                  CASE
-                    WHEN confidence >= 90 THEN '90-100'
-                    WHEN confidence >= 80 THEN '80-89'
-                    WHEN confidence >= 70 THEN '70-79'
-                    WHEN confidence >= 60 THEN '60-69'
-                    ELSE '<60' END AS bucket,
-                  COUNT(*) n,
-                  AVG(CASE WHEN correct IS NOT NULL THEN correct END) accuracy,
-                  AVG(confidence) avg_conf
-                FROM director_outcomes
-                WHERE symbol = ? AND actionable = 1 AND correct IS NOT NULL
-                GROUP BY bucket ORDER BY bucket DESC
-                """,
-                (symbol,),
-            ).fetchall()
-            calibration = [{"bucket": r["bucket"], "n": r["n"],
-                            "stated_confidence": round(r["avg_conf"] or 0, 1),
-                            "actual_accuracy": round((r["accuracy"] or 0) * 100, 1)}
-                           for r in cal_rows]
-
-            totals = conn.execute(
-                """SELECT COUNT(*) n,
-                          AVG(CASE WHEN correct IS NOT NULL THEN correct END) accuracy,
-                          AVG(score) avg_score
-                   FROM director_outcomes WHERE symbol = ? AND actionable = 1""",
-                (symbol,),
-            ).fetchone()
-
-            worst = conn.execute(
-                """SELECT directive_id, ts, directive, side, score, classification, mfe, mae, pnl_proxy_pts
-                   FROM director_outcomes
-                   WHERE symbol = ? AND actionable = 1
-                   ORDER BY score ASC, ts DESC LIMIT 10""",
-                (symbol,),
-            ).fetchall()
-            worst_list = [dict(r) for r in worst]
-
+            found = [dict(r) for r in conn.execute(
+                "SELECT * FROM director_outcomes WHERE symbol=? AND grade_rules=? ORDER BY ts", (symbol, trade_grading.RULES))]
             conn.close()
     except Exception as e:  # pragma: no cover
         return {"ok": False, "error": str(e)}
 
+    # The Director repeats itself every few seconds. Within one window, the same kind
+    # of directive for the same side is one decision, so it counts once.
+    streams: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for r in found:
+        if r["actionable"]:
+            streams.setdefault((r["family"], r["side"] or ""), []).append(r)
+    rows = [r for stream in streams.values()
+            for r, ok in zip(stream, trade_grading.independent([_epoch(x["ts"]) for x in stream], HORIZON_S)) if ok]
+
+    def _avg(group, key, digits=1, scale=1):
+        values = [r[key] for r in group if r[key] is not None]
+        return round(scale * sum(values) / len(values), digits) if values else 0.0
+
+    families = {name: {"n": len(group), "avg_score": _avg(group, "score"), "accuracy": _avg(group, "correct", scale=100),
+                       "avg_pnl_pts": _avg(group, "pnl_proxy_pts", 2)}
+                for name in sorted({r["family"] for r in rows}) for group in [[r for r in rows if r["family"] == name]]}
+    exits = [r for r in rows if r["family"] == "EXIT"]
+    premature_exit_rate = round(100.0 * sum(r["classification"] == "PREMATURE_EXIT" for r in exits) / len(exits), 1) if exits else 0.0
+    calibration = []
+    for label, low, high in (("<60", -1, 60), ("90-100", 90, 101), ("80-89", 80, 90), ("70-79", 70, 80), ("60-69", 60, 70)):
+        group = [r for r in rows if r["correct"] is not None and low <= (r["confidence"] or 0) < high]
+        if group:
+            calibration.append({"bucket": label, "n": len(group), "stated_confidence": _avg(group, "confidence"),
+                                "actual_accuracy": _avg(group, "correct", scale=100)})
+    worst_list = [{k: r[k] for k in ("directive_id", "ts", "directive", "side", "score", "classification", "mfe", "mae", "pnl_proxy_pts")}
+                  for r in sorted(sorted(rows, key=lambda r: r["ts"], reverse=True), key=lambda r: r["score"])[:10]]
+
     return {
         "ok": True, "symbol": symbol,
-        "totals": {"scored_actionable": totals["n"] or 0,
-                   "overall_accuracy": round((totals["accuracy"] or 0) * 100, 1),
-                   "avg_score": round(totals["avg_score"] or 0, 1)},
+        "totals": {"scored_actionable": len(rows), "overall_accuracy": _avg(rows, "correct", scale=100),
+                   "avg_score": _avg(rows, "score")},
+        "excluded": {"overlapping": sum(len(x) for x in streams.values()) - len(rows),
+                     "no_data": sum(r["classification"] == "NO_DATA" for r in found)},
+        "grade_rules": trade_grading.RULES,
         "by_family": families,
         "premature_exit_rate": premature_exit_rate,
         "confidence_calibration": calibration,
         "worst_decisions": worst_list,
         "lens": "directive_correct",
         "note": "Accuracy = share of directives that were correct on their own terms; "
-                "avg_pnl_pts is a secondary trade-P&L proxy in SPX points.",
+                "avg_pnl_pts is in SPX points; for ENTER it is the trade's result after costs.",
     }

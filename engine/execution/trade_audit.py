@@ -11,6 +11,7 @@ import os
 import threading
 from typing import Any, Dict, List, Optional
 
+from engine.log_redaction import redact
 from engine.persistent_store import persistent_file_dir
 
 _AUDIT_DIR = os.getenv("TRADE_AUDIT_DIR") or persistent_file_dir("trade_audit")
@@ -26,7 +27,7 @@ _SECRET_KEYS = frozenset({
 
 
 def _redact(obj: Any) -> Any:
-    """Recursively strip anything that looks like a secret."""
+    """Recursively strip anything that looks like a secret, inside text too."""
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
@@ -37,7 +38,9 @@ def _redact(obj: Any) -> Any:
         return out
     if isinstance(obj, (list, tuple)):
         return [_redact(v) for v in obj]
-    return obj
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    return redact(obj)
 
 
 def _today_path() -> str:

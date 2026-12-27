@@ -48,12 +48,13 @@ def grade(se, bars, side="CALL", received=T0, now=None, price=6900):
 # ── signal grades ───────────────────────────────────────────────────────────
 @pytest.mark.parametrize("side,s", [("CALL", 1), ("PUT", -1)])
 @pytest.mark.parametrize("moves,label,pnl", [
-    ({1: (9, -1, 8, 0)}, "WIN", 3.0),                 # ran to +9: the target still pays 3
-    ({1: (1, -4, -4, 0)}, "LOSS", -3.0),
-    ({1: (-4, -8, -6, -5)}, "LOSS", -5.0),            # opened beyond the stop
-    ({1: (5, -4, 0, 0)}, "LOSS", -3.0),               # both in one minute: assume the worst
-    ({4: (2, 0, 1.5, 0)}, "SCRATCH", 1.5),            # what the last close was worth, not zero
-    ({}, "SCRATCH", 0.0),
+    ({1: (9, -1, 8, 0)}, "WIN", 2.2),                 # ran to +9: the target pays 3, less 0.8 of costs
+    ({1: (1, -4, -4, 0)}, "LOSS", -3.8),
+    ({1: (-4, -8, -6, -5)}, "LOSS", -5.8),            # opened beyond the stop
+    ({1: (5, -4, 0, 0)}, "LOSS", -3.8),               # both in one minute: assume the worst
+    ({4: (2, 0, 1.5, 0)}, "WIN", 0.7),                # out at the last close
+    ({4: (2, 0, 0.5, 0)}, "LOSS", -0.3),              # up half a point does not cover the spread
+    ({}, "LOSS", -0.8),
 ])
 def test_result_is_what_the_trade_could_book(se, side, s, moves, label, pnl):
     bars = []
@@ -66,15 +67,15 @@ def test_result_is_what_the_trade_could_book(se, side, s, moves, label, pnl):
 
 def test_bar_opening_as_the_window_ends_is_not_used(se):
     _, row = grade(se, [bar(m) for m in range(5)] + [bar(5, h=20)])
-    assert row[:3] == ("SCRATCH", 0.0, 0.0)
+    assert row[:3] == ("LOSS", -0.8, 0.0)
 
 
 @pytest.mark.parametrize("second,first", [(2, 0), (10, 0), (11, 1), (45, 1)])
 def test_first_minute_counts_when_the_alert_is_prompt(se, second, first):
     received = T0.replace(second=second)
-    bars = [bar(0, l=-5)] + [bar(m) for m in range(1, 7)]
+    bars = [bar(0, l=-5)] + [bar(m, h=2, c=2) for m in range(1, 7)]
     _, row = grade(se, bars, received=received)
-    assert row[0] == ("LOSS" if first == 0 else "SCRATCH")
+    assert row[0] == ("LOSS" if first == 0 else "WIN")
 
 
 @pytest.mark.parametrize("missing", range(5))
@@ -115,14 +116,14 @@ def test_old_grades_are_kept_but_not_counted(se, tmp_path):
     grade(se, [bar(m, h=9) for m in range(5)])
     assert se.sync_completed_to_learning() == {"eligible": 1, "synced": 1, "failed": 0}
     card = se.scorecard()
-    assert card["n"] == 1 and card["avg_pnl_pts"] == 3.0 and card["excluded"]["older_rules_or_window"] == 1
+    assert card["n"] == 1 and card["avg_pnl_pts"] == 2.2 and card["excluded"]["older_rules_or_window"] == 1
     old = [r for r in se.recent_signals() if r["received_at"].startswith("2026-12-21")][0]
     assert old["outcome"] == "WIN" and old["outcome_pnl"] is None
     records = learning.learning_history()
     assert "PINE-OLD" not in {r["trade_id"] for r in records} and len(records) == 2
     assert learning.get_learning_record("PINE-OLD")                         # nothing deleted
     new = next(r for r in records if r["trade_id"].startswith("PINE-"))
-    assert new["realized_pnl"] == 3.0 and new["r_multiple"] == 1.0 and new["duration_minutes"] == 5
+    assert new["realized_pnl"] == 2.2 and new["r_multiple"] == pytest.approx(2.2 / 3, abs=1e-3) and new["duration_minutes"] == 5
 
 
 # ── decision grades ─────────────────────────────────────────────────────────

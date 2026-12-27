@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import os
@@ -30,6 +31,7 @@ from engine.institutional_intelligence_mesh import build_intelligence_mesh
 from engine.canonical_persistence import connect as canonical_sqlite_connect
 from engine import tv_webhook_guard as _tv_guard
 from engine.gamma_freshness import GammaFreshness
+from engine import trade_grading
 from engine.execution import safety_state as _safety_state
 from engine.log_redaction import redact as _redact
 from engine.scanner_settlement_phase_memory_attribution import (
@@ -1743,11 +1745,6 @@ SCANNER_STATE: Dict[str, Any] = {
     "scan_in_progress":       False,
     "signal_log":             [],
     "last_valid_ici":         {},
-    "bars_above_vah":         0,
-    "bars_below_val":         0,
-    "bars_above_poc":         0,
-    "bars_below_poc":         0,
-    "_bar_day":               None,
     # EIE history buffers (rolling 10-cycle window)
     "flow_history":           [],   # net_premium per scan cycle
     "delta_score_history":    [],   # ICI score per scan cycle
@@ -2622,15 +2619,27 @@ def get_intraday_bars_for_date(ticker: str, session_date: str, multiplier: int =
     return data.get("results", []) if data else []
 
 
+VIX_MAX_AGE_SECONDS = 1200
+
+
 def get_vix_price() -> Optional[float]:
-    """Fetch the current VIX level. Uses the Polygon indices snapshot."""
+    """The current VIX level from the Polygon indices snapshot.
+
+    While the market is open, None when it has no value from the last 20 minutes:
+    yesterday's close must not pass for today's volatility.
+    """
     # Indices snapshot — works on Indices Advanced plan
     data = safe_get_json("https://api.polygon.io/v3/snapshot?ticker.any_of=I:VIX", timeout=10)
     if data:
         results = data.get("results") or []
         for r in results:
-            val = safe_float((r.get("session") or {}).get("close") or
-                             (r.get("session") or {}).get("previous_close"), 0.0)
+            session = r.get("session") or {}
+            val = safe_float(r.get("value") or session.get("close"), 0.0)
+            if session_status() == "MARKET_OPEN":
+                if time.time() - safe_float(r.get("last_updated"), 0.0) / 1e9 > VIX_MAX_AGE_SECONDS:
+                    continue
+            elif val <= 0:
+                val = safe_float(session.get("previous_close"), 0.0)
             if val > 0:
                 return val
     # No substitute: VIXY is an ETF share price, not a VIX level.
@@ -3967,10 +3976,14 @@ def resolve_open_trades() -> int:
             opened_date = dt.datetime.fromisoformat(row["opened_at"]).date()
         except Exception:
             continue
+        # The rest of the entry day first: a stop hit that afternoon ended the trade.
+        opened_ms = dt.datetime.fromisoformat(row["opened_at"]).timestamp() * 1000
+        entry_day = [b for b in get_intraday_bars_for_date(row["ticker"], opened_date.isoformat(), 5)
+                     if safe_float(b.get("t")) >= opened_ms and safe_float(b.get("h")) > 0 and safe_float(b.get("l")) > 0]
         bars = [b for b in get_daily_bars(row["ticker"], days=TRACK_MAX_HOLD_DAYS + 10) if _bar_date(b) and _bar_date(b) > opened_date]
         bars.sort(key=lambda b: _bar_date(b))
         outcome, resolved_on, days_held = None, None, None
-        for i, bar in enumerate(bars[:TRACK_MAX_HOLD_DAYS]):
+        for day, bar in [(0, b) for b in entry_day] + list(enumerate(bars[:TRACK_MAX_HOLD_DAYS], 1)):
             high, low = safe_float(bar.get("h")), safe_float(bar.get("l"))
             if row["direction"] == "CALL":
                 hit_stop = low <= row["stock_stop"]
@@ -3985,13 +3998,13 @@ def resolve_open_trades() -> int:
             # that as the stop, since protecting against overstating win rate matters
             # more here than flattering it.
             if hit_stop:
-                outcome, resolved_on, days_held = "STOP", _bar_date(bar), i + 1
+                outcome, resolved_on, days_held = "STOP", _bar_date(bar), day
                 break
             if hit_t2:
-                outcome, resolved_on, days_held = "T2", _bar_date(bar), i + 1
+                outcome, resolved_on, days_held = "T2", _bar_date(bar), day
                 break
             if hit_t1:
-                outcome, resolved_on, days_held = "T1", _bar_date(bar), i + 1
+                outcome, resolved_on, days_held = "T1", _bar_date(bar), day
                 break
         if outcome is None and len(bars) >= TRACK_MAX_HOLD_DAYS:
             outcome, resolved_on, days_held = "EXPIRED", _bar_date(bars[TRACK_MAX_HOLD_DAYS - 1]), TRACK_MAX_HOLD_DAYS
@@ -4013,8 +4026,8 @@ def resolve_open_trades() -> int:
 # ═══════════════════════════════════════════════════════════════════════════════
 # APEX SIGNAL-OUTCOME SPINE  (Piece Two)
 # ───────────────────────────────────────────────────────────────────────────────
-# Logs every actionable APEX decision with its full entry context, then samples
-# price on each scan to track MFE / MAE and resolve WIN / LOSS / EXPIRED intraday.
+# Logs every actionable APEX decision with its full entry context, then grades it
+# with engine/trade_grading.py, the rules every grader shares.
 # This is the measurement foundation for calibrated conviction and pattern memory
 # — every number it produces comes from a realized outcome, never an estimate.
 #
@@ -4026,7 +4039,9 @@ SPINE_ENABLED         = os.getenv("SPINE_ENABLED", "true").lower() == "true"
 SPINE_DB_PATH         = os.getenv("SPINE_DB_PATH", DB_PATH)
 SPINE_LOG_WHEN_CLOSED = os.getenv("SPINE_LOG_WHEN_CLOSED", "false").lower() == "true"
 SPINE_MIN_STAGE       = os.getenv("SPINE_MIN_STAGE", "PREPARE").upper()
-SPINE_MAX_HOLD_MIN    = int(os.getenv("SPINE_MAX_HOLD_MIN", "120"))   # EXPIRE after this many minutes open
+SPINE_WINDOW_MIN      = 5       # how long APEX holds a position
+# Rows the recommendation ledger adds to this table are spreads; it settles them itself.
+_SPINE_OWN            = "COALESCE(context_json,'') NOT LIKE '%recommendation_ledger%'"
 SPINE_LOCK            = threading.Lock()
 SPINE_AVAILABLE       = False
 
@@ -4090,6 +4105,8 @@ def init_signal_spine() -> None:
                         updated_at    TEXT
                     )
                 """)
+                if "grade_rules" not in {r[1] for r in conn.execute("PRAGMA table_info(apex_signals)")}:
+                    conn.execute("ALTER TABLE apex_signals ADD COLUMN grade_rules TEXT")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spine_open ON apex_signals (ticker, status)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spine_date ON apex_signals (session_date)")
                 conn.commit()
@@ -4168,8 +4185,8 @@ def _spine_extract(ticker, result):
 
 
 def log_apex_signal(ticker, result, session_state):
-    """Log a new signal the first time a ticker+direction setup becomes actionable.
-    De-dupes against an existing OPEN row for the same ticker+direction. Returns id or None."""
+    """Log an actionable setup. One signal per five minutes, whatever its direction,
+    because APEX holds one position at a time. Returns id or None."""
     if not SPINE_AVAILABLE:
         return None
     if session_state != "MARKET_OPEN" and not SPINE_LOG_WHEN_CLOSED:
@@ -4182,11 +4199,10 @@ def log_apex_signal(ticker, result, session_state):
     with SPINE_LOCK:
         conn = _spine_conn()
         try:
-            dup = conn.execute(
-                "SELECT id FROM apex_signals WHERE ticker=? AND direction=? AND status='OPEN'",
-                (ticker, ctx["direction"]),
+            last = conn.execute(
+                f"SELECT created_at FROM apex_signals WHERE ticker=? AND {_SPINE_OWN} ORDER BY id DESC LIMIT 1", (ticker,),
             ).fetchone()
-            if dup:
+            if last and now - dt.datetime.fromisoformat(last["created_at"]) < dt.timedelta(minutes=SPINE_WINDOW_MIN):
                 return None
             conn.execute("""
                 INSERT INTO apex_signals (
@@ -4211,94 +4227,69 @@ def log_apex_signal(ticker, result, session_state):
             conn.close()
 
 
-from engine.signal_integrity_guard import evaluate_signal_thresholds, finite_number
+_SPINE_BARS_TRIED: Dict[str, float] = {}
 
 
 def update_open_signals(ticker, price, session_state):
-    """Sample price for every OPEN signal on this ticker: update MFE/MAE and resolve
-    WIN / LOSS / EXPIRED. Sampled resolution — if a target and the stop are both crossed
-    between samples we count the stop (never overstate win rate). Returns resolved count."""
+    """Grade every OPEN signal whose five minutes are over, from the 1-minute bars of
+    those minutes, so it does not matter whether anyone had the dashboard open.
+    Returns the number graded."""
     if not SPINE_AVAILABLE:
         return 0
-    price = _spine_num(price)
-    resolved = 0
     now = now_et()
-    with SPINE_LOCK:
-        conn = _spine_conn()
+    price = _spine_num(price)
+
+    def _started(row):
         try:
-            rows = conn.execute(
-                "SELECT * FROM apex_signals WHERE ticker=? AND status='OPEN'", (ticker,)
-            ).fetchall()
-            for row in rows:
-                entry = finite_number(row["entry_price"])
-                stop = finite_number(row["stop"])
-                t1 = finite_number(row["target1"])
-                t2 = finite_number(row["target2"])
-                raw_risk = finite_number(row["risk_points"])
-                risk = raw_risk if raw_risk is not None and raw_risk > 0 else (
-                    abs(entry - stop) if entry is not None and stop is not None and entry != stop else 1.0
-                )
-                is_call = row["direction"] == "CALL"
-                fav = ((price - entry) if is_call else (entry - price)) if price is not None and entry is not None else None
-                mfe = finite_number(row["mfe"]) or 0.0
-                mae = finite_number(row["mae"]) or 0.0
-                if fav is not None:
-                    if fav > mfe: mfe = fav
-                    if -fav > mae: mae = -fav
+            started = dt.datetime.fromisoformat(row["created_at"])
+            return started if started.tzinfo else started.replace(tzinfo=EASTERN)
+        except (TypeError, ValueError):
+            return None
 
-                status, exit_price, exit_reason = "OPEN", None, None
-                reason, level, missing = evaluate_signal_thresholds(
-                    price, row["direction"], stop, t1, t2
-                )
-                if missing:
-                    print(f"[APEX SIGNAL INTEGRITY] ticker={ticker} signal_id={row['id']} "
-                          f"missing={','.join(missing)} threshold_resolution=ABSTAIN", flush=True)
-                if reason and entry is not None:
-                    status = "LOSS" if reason == "STOP" else "WIN"
-                    exit_price, exit_reason = level, reason
-
-                try:
-                    opened = dt.datetime.fromisoformat(row["created_at"])
-                    held_s = int((now - opened).total_seconds())
-                except Exception:
-                    held_s = None
-                session_over = session_state != "MARKET_OPEN"
-                too_long = held_s is not None and held_s > SPINE_MAX_HOLD_MIN * 60
-                if status == "OPEN" and (session_over or too_long):
-                    status = "EXPIRED"
-                    exit_price = price if price is not None else row["last_price"]
-                    exit_reason = "SESSION_END" if session_over else "MAX_HOLD"
-
-                if status == "OPEN":
-                    conn.execute(
-                        "UPDATE apex_signals SET mfe=?, mae=?, mfe_r=?, mae_r=?, last_price=?, "
-                        "samples=samples+1, updated_at=? WHERE id=?",
-                        (mfe, mae, mfe / risk, mae / risk, price, now.isoformat(), row["id"]),
-                    )
-                else:
-                    ex = exit_price if exit_price is not None else (price if price is not None else entry)
-                    if ex is None or entry is None:
-                        # Do not manufacture an outcome from absent prices.
-                        conn.execute(
-                            "UPDATE apex_signals SET mfe=?, mae=?, mfe_r=?, mae_r=?, updated_at=? WHERE id=?",
-                            (mfe, mae, mfe / risk, mae / risk, now.isoformat(), row["id"]),
-                        )
-                        continue
-                    signed = (ex - entry) if is_call else (entry - ex)
-                    conn.execute(
-                        "UPDATE apex_signals SET status=?, mfe=?, mae=?, mfe_r=?, mae_r=?, "
-                        "last_price=?, samples=samples+1, exit_price=?, exit_at=?, exit_reason=?, "
-                        "hold_seconds=?, outcome_r=?, updated_at=? WHERE id=?",
-                        (status, mfe, mae, mfe / risk, mae / risk, price, ex, now.isoformat(),
-                         exit_reason, held_s, signed / risk, now.isoformat(), row["id"]),
-                    )
-                    resolved += 1
-            conn.commit()
-        except Exception as e:
-            print(f"update_open_signals error ({ticker}): {e}", flush=True)
-        finally:
-            conn.close()
-    return resolved
+    try:
+        with SPINE_LOCK, contextlib.closing(_spine_conn()) as conn:
+            if price is not None:
+                conn.execute("UPDATE apex_signals SET last_price=?, samples=samples+1, updated_at=? "
+                             f"WHERE ticker=? AND status='OPEN' AND {_SPINE_OWN}", (price, now.isoformat(), ticker))
+                conn.commit()
+            rows = conn.execute(f"SELECT * FROM apex_signals WHERE ticker=? AND status='OPEN' AND {_SPINE_OWN}",
+                                (ticker,)).fetchall()
+        due = []
+        for row in rows:
+            started = _started(row)
+            end = trade_grading.window_bars(started, [], SPINE_WINDOW_MIN)[1] if started else None
+            if end is None or now >= end + dt.timedelta(minutes=1):
+                due.append((row, started))
+        if not due or 0 <= time.time() - _SPINE_BARS_TRIED.get(ticker, -60.0) < 60:
+            return 0
+        _SPINE_BARS_TRIED[ticker] = time.time()
+        bars = get_intraday_bars(ticker, 1, 3) or []
+        done = 0
+        for row, started in due:
+            window, end = trade_grading.window_bars(started, bars, SPINE_WINDOW_MIN) if started else ([], None)
+            if len(window) == SPINE_WINDOW_MIN:
+                # Entry is the first price after the signal; the composed price can be a minute old.
+                entry = trade_grading.number(window[0].get("o")) or _spine_num(row["entry_price"])
+                g = trade_grading.grade(entry, row["direction"], window)
+                r_of = lambda points: round(points / trade_grading.STOP_POINTS, 4)
+                values = ("WIN" if g["won"] else "LOSS", entry, g["mfe"], -g["mae"], r_of(g["mfe"]), r_of(-g["mae"]),
+                          entry + g["gross_points"] * (1 if row["direction"] == "CALL" else -1), g["exit_reason"],
+                          SPINE_WINDOW_MIN * 60, r_of(g["net_points"]))
+            elif started is None or now - started > dt.timedelta(days=1):
+                values = ("NO_DATA", row["entry_price"], None, None, None, None, None, "NO_DATA", None, None)
+            else:
+                continue
+            with SPINE_LOCK, contextlib.closing(_spine_conn()) as conn:
+                conn.execute("UPDATE apex_signals SET status=?, entry_price=?, mfe=?, mae=?, mfe_r=?, mae_r=?, exit_price=?, "
+                             "exit_reason=?, hold_seconds=?, outcome_r=?, exit_at=?, updated_at=?, grade_rules=? "
+                             "WHERE id=? AND status='OPEN'",
+                             (*values, end.isoformat() if end else None, now.isoformat(), trade_grading.RULES, row["id"]))
+                conn.commit()
+            done += 1
+        return done
+    except Exception as e:
+        print(f"update_open_signals error ({ticker}): {e}", flush=True)
+        return 0
 
 
 def _spine_ingest(ticker, result):
@@ -4317,11 +4308,11 @@ def _spine_ingest(ticker, result):
 
 
 def signal_spine_stats(direction=None):
-    """Aggregate edge statistics over resolved signals. Every figure is measured from
-    realized outcomes. win_rate is over decided trades (WIN+LOSS), excluding EXPIRED."""
+    """Aggregate edge statistics over signals graded by the current rules, after costs.
+    Older results are counted in ``n_older_rules`` and otherwise left out."""
     empty = {
         "available": SPINE_AVAILABLE, "ready": False, "n_total": 0, "n_open": 0,
-        "n_resolved": 0, "wins": 0, "losses": 0, "expired": 0, "win_rate": None,
+        "n_resolved": 0, "wins": 0, "losses": 0, "no_data": 0, "win_rate": None,
         "avg_outcome_r": None, "avg_hold_min": None, "avg_mfe_r": None,
         "avg_mae_r": None, "min_sample_for_confidence": 20,
     }
@@ -4332,7 +4323,7 @@ def signal_spine_stats(direction=None):
         try:
             where = "" if not direction else f" AND direction='{direction.upper()}'"
             rows = conn.execute(
-                f"SELECT status, outcome_r, hold_seconds, mfe_r, mae_r FROM apex_signals WHERE 1=1{where}"
+                f"SELECT status, outcome_r, hold_seconds, mfe_r, mae_r, grade_rules FROM apex_signals WHERE {_SPINE_OWN}{where}"
             ).fetchall()
         except Exception as e:
             print(f"signal_spine_stats error: {e}", flush=True)
@@ -4341,11 +4332,11 @@ def signal_spine_stats(direction=None):
             conn.close()
 
     n_open = sum(1 for r in rows if r["status"] == "OPEN")
+    older = sum(1 for r in rows if r["status"] != "OPEN" and r["grade_rules"] != trade_grading.RULES)
+    rows = [r for r in rows if r["status"] == "OPEN" or r["grade_rules"] == trade_grading.RULES]
     wins   = [r for r in rows if r["status"] == "WIN"]
     losses = [r for r in rows if r["status"] == "LOSS"]
-    expired = [r for r in rows if r["status"] == "EXPIRED"]
-    decided = wins + losses
-    resolved = decided + expired
+    decided = resolved = wins + losses
 
     def _avg(vals):
         vals = [v for v in vals if v is not None]
@@ -4360,8 +4351,10 @@ def signal_spine_stats(direction=None):
         "n_resolved": len(resolved),
         "wins": len(wins),
         "losses": len(losses),
-        "expired": len(expired),
         "win_rate": round(100 * len(wins) / len(decided), 1) if decided else None,
+        "no_data": sum(1 for r in rows if r["status"] == "NO_DATA"),
+        "n_older_rules": older,
+        "cost_points": trade_grading.COST_POINTS,
         "avg_outcome_r": _avg([r["outcome_r"] for r in resolved]),
         "avg_hold_min": round(avg_hold_s / 60, 1) if avg_hold_s is not None else None,
         "avg_mfe_r": _avg([r["mfe_r"] for r in resolved]),
@@ -4902,11 +4895,11 @@ def scanner_loop() -> None:
                     print(f"signal_evaluator: promoted {_sync['synced']} simulated trigger trade(s) to Phase 22.", flush=True)
             except Exception as e:
                 print(f"signal_evaluator mark error (recovered): {e}", flush=True)
-        # APEX 7.6.0: settle any premium structures whose 0DTE session has closed,
-        # reusing the same SPX bar-sampling spine as the directional grader.
+        update_open_signals(ASSISTANT_TICKER, None, session_status())
+        # Price each logged premium structure at its five-minute exit.
         if PREMIUM_STRATEGY_AVAILABLE and premium_grade_due is not None:
             try:
-                _pg = premium_grade_due(get_intraday_bars, now_et)
+                _pg = premium_grade_due(globals().get("_premium_canonical_chain_fetcher"), now_et)
                 if _pg:
                     print(f"premium_strategy: graded {_pg} recommendation(s).", flush=True)
             except Exception as e:
@@ -7324,9 +7317,9 @@ def api_apex_signals():
     """GET /api/apex_signals — APEX signal-outcome spine (Piece Two).
 
     Every actionable APEX decision logged with entry context, plus the tracked
-    outcome (MFE/MAE/WIN/LOSS/EXPIRED). Query params:
+    outcome (MFE/MAE/WIN/LOSS/NO_DATA). Query params:
       ?limit=N        (default 50)
-      ?status=OPEN|WIN|LOSS|EXPIRED
+      ?status=OPEN|WIN|LOSS|NO_DATA
     Returns the log AND measured edge statistics (never estimated).
     """
     try:
@@ -8613,23 +8606,18 @@ def api_institutional_os():
                     _cur_price = canonical_ms.get("price") or _sf((flow_snapshot or {}).get("stock_price"))
                     _minutes_o = canonical_ms.get("minutes_open", 0) or 0
 
-                    # Track POC history in the STATE_STORE across calls
-                    _poc_key = f"poc_history_{ticker}"
-                    with STATE_LOCK:
-                        _poc_hist = SCANNER_STATE.get(_poc_key) or []
-                    _cur_poc = _sf(_vp_lvls.get("poc"))
-                    _prior_poc_ai = _sf((_vp_pri.get("levels") or {}).get("poc"))
-                    _earlier_poc  = _poc_hist[-1] if len(_poc_hist) >= 1 else None
-                    if _cur_poc > 0:
-                        with STATE_LOCK:
-                            _poc_hist.append(_cur_poc)
-                            SCANNER_STATE[_poc_key] = _poc_hist[-20:]  # keep last 20
+                    # Acceptance: closed 5-minute bars in a row beyond each level, while
+                    # price is still beyond it. Refreshing the page adds nothing.
+                    def _bars_beyond(level_name, above):
+                        level, px = _sf(_vp_lvls.get(level_name)), _cur_price or 0.0
+                        if level <= 0 or px <= 0 or not (px > level if above else px < level):
+                            return 0
+                        return trade_grading.closed_bars_beyond(intraday_bars or [], level, above, now=now_et())
 
                     auction_intel = build_auction_intelligence(
                         current_profile  = _vp_cur,
                         prior_profile    = _vp_pri,
                         latest_profile   = volume_bundle.get("latest_profile"),
-                        earlier_poc      = _earlier_poc,
                         current_price    = _cur_price or 0.0,
                         flow_bias        = _fl_obj.get("bias", "MIXED"),
                         flow_momentum    = _fl_obj.get("flow_momentum", "STABLE"),
@@ -8641,43 +8629,12 @@ def api_institutional_os():
                         prev_day_vah     = 0.0,
                         prev_day_val     = 0.0,
                         minutes_open     = _minutes_o,
-                        bars_above_vah   = int(SCANNER_STATE.get("bars_above_vah", 0)),
-                        bars_below_val   = int(SCANNER_STATE.get("bars_below_val", 0)),
-                        bars_above_poc   = int(SCANNER_STATE.get("bars_above_poc", 0)),
-                        bars_below_poc   = int(SCANNER_STATE.get("bars_below_poc", 0)),
+                        bars_above_vah   = _bars_beyond("vah", True),
+                        bars_below_val   = _bars_beyond("val", False),
+                        bars_above_poc   = _bars_beyond("poc", True),
+                        bars_below_poc   = _bars_beyond("poc", False),
                     )
                     result["auction_intelligence"] = auction_intel
-
-                    # ── Update bar-level acceptance counters ──
-                    # These persist across scan cycles to track acceptance duration
-                    _vah = _sf(_vp_lvls.get("vah"))
-                    _val = _sf(_vp_lvls.get("val"))
-                    _poc = _sf(_vp_lvls.get("poc"))
-                    _px  = _cur_price or 0.0
-                    if _px > 0 and _vah > 0 and _val > 0:
-                        _new_day = SCANNER_STATE.get("_bar_day") != now_et().strftime("%Y-%m-%d")
-                        if _new_day:
-                            SCANNER_STATE["bars_above_vah"] = 0
-                            SCANNER_STATE["bars_below_val"] = 0
-                            SCANNER_STATE["bars_above_poc"] = 0
-                            SCANNER_STATE["bars_below_poc"] = 0
-                            SCANNER_STATE["_bar_day"] = now_et().strftime("%Y-%m-%d")
-                        if _px > _vah:
-                            SCANNER_STATE["bars_above_vah"] = SCANNER_STATE.get("bars_above_vah", 0) + 1
-                            SCANNER_STATE["bars_below_val"] = 0
-                        elif _px < _val:
-                            SCANNER_STATE["bars_below_val"] = SCANNER_STATE.get("bars_below_val", 0) + 1
-                            SCANNER_STATE["bars_above_vah"] = 0
-                        else:
-                            SCANNER_STATE["bars_above_vah"] = 0
-                            SCANNER_STATE["bars_below_val"] = 0
-                        if _poc > 0:
-                            if _px > _poc:
-                                SCANNER_STATE["bars_above_poc"] = SCANNER_STATE.get("bars_above_poc", 0) + 1
-                                SCANNER_STATE["bars_below_poc"] = 0
-                            else:
-                                SCANNER_STATE["bars_below_poc"] = SCANNER_STATE.get("bars_below_poc", 0) + 1
-                                SCANNER_STATE["bars_above_poc"] = 0
                 except Exception as _ai_err2:
                     print(f"Auction intelligence error (non-fatal): {_ai_err2}", flush=True)
 

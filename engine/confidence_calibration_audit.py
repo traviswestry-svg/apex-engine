@@ -250,7 +250,7 @@ def _horizon_rows(record: Mapping[str, Any]) -> list[dict[str, Any]]:
         row = dict(record)
         row["horizon"] = name
         row["confidence"] = h.get("confidence")
-        row["won"] = record.get("won") if h.get("direction") == canonical else not bool(record.get("won"))
+        row["won"] = record.get("won") if h.get("direction") == canonical else bool(record.get("opposite_won", not record.get("won")))
         out.append(row)
     return out
 

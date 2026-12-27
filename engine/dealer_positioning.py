@@ -651,9 +651,12 @@ def build_momentum_probability(
     elif hedging_pressure_level == "MEDIUM":
         score += 6
 
-    # POC migration = institutional acceptance = momentum confirmed
-    if poc_migration in ("RISING", "FALLING"):
-        score += 10
+    # POC migration confirms momentum only when it goes the way the flow does
+    flow_up = {"BULLISH": True, "BEARISH": False}.get(flow_bias)
+    poc_up = {"RISING": True, "FALLING": False}.get(poc_migration)
+    poc_opposes = None not in (flow_up, poc_up) and flow_up != poc_up
+    if poc_up is not None:
+        score += -10 if poc_opposes else 10
 
     # Flow confirmation
     if flow_bias in ("BULLISH", "BEARISH"):
@@ -672,7 +675,7 @@ def build_momentum_probability(
         summary = (
             f"High momentum probability ({probability:.0f}%). "
             f"{'Negative gamma forces dealers to amplify the move. ' if dealer_gamma_regime == 'NEGATIVE_GAMMA' else ''}"
-            f"{'POC migration confirms institutional acceptance of the trend. ' if poc_migration in ('RISING','FALLING') else ''}"
+            f"{'POC migration confirms institutional acceptance of the trend. ' if poc_up is not None and not poc_opposes else ''}"
             "Trend continuation is the highest probability outcome."
         )
         trade_implication = "Momentum and trend-following strategies are favored. Avoid fading."

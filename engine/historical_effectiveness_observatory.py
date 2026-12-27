@@ -124,7 +124,7 @@ def _extract_regimes(snapshot: Mapping[str, Any]) -> dict[str, str]:
 def _record(decision: Mapping[str, Any], grade: Mapping[str, Any]) -> dict[str, Any]:
     snap = _load(decision.get("snapshot_json"))
     out = _load(grade.get("outcome_json"))
-    won = bool(out.get("direction_correct", out.get("won", False)))
+    won = bool(out.get("won", out.get("direction_correct", False)))
     confidence = _pct(decision.get("confidence"))
     setup = _norm(_path(snap, "setup", "playbook", "strategy", "institutional_decision_object.strategy", "institutional_decision_object.playbook"))
     return {
@@ -139,6 +139,8 @@ def _record(decision: Mapping[str, Any], grade: Mapping[str, Any]) -> dict[str, 
         "setup": setup,
         "session_period": _session_period(decision.get("observed_at")),
         "won": won,
+        # After costs both sides can lose, so the other side is not simply "not won".
+        "opposite_won": bool(out.get("opposite_won", not won)),
         "directional_move": _f(out.get("directional_move")),
         "mfe": _f(out.get("mfe")),
         "mae": _f(out.get("mae")),
@@ -194,7 +196,7 @@ def _horizon_breakdown(rows: list[dict[str, Any]], minimum_sample: int) -> list[
             derived = dict(r)
             # Grade outcome is relative to canonical direction. Flip correctness when
             # a captured horizon explicitly opposed that canonical prediction.
-            derived["won"] = r["won"] if direction == canonical else not r["won"]
+            derived["won"] = r["won"] if direction == canonical else r["opposite_won"]
             derived["confidence"] = horizon.get("confidence") if isinstance(horizon, Mapping) else None
             groups[name].append(derived)
     out = []

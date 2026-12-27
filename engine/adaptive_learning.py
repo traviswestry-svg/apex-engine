@@ -4,6 +4,7 @@ Outcome-calibrated, bounded learning for advisory scoring weights. The engine is
 shadow-first, auditable, and cannot place or modify orders.
 """
 from __future__ import annotations
+from engine import trade_grading
 from .canonical_persistence import connect as canonical_connect
 
 import json
@@ -143,7 +144,10 @@ def record_outcome(event: Mapping[str, Any], path: str | Path = DEFAULT_DB) -> i
 
 def recalibrate(path: str | Path = DEFAULT_DB) -> dict[str, Any]:
     with _connect(path) as conn:
-        rows = conn.execute("SELECT confidence,won,realized_return,features_json FROM adaptive_outcomes ORDER BY id").fetchall()
+        rows = conn.execute("SELECT confidence,won,realized_return,features_json,metadata_json FROM adaptive_outcomes ORDER BY id").fetchall()
+    # The automatic grader's results count only when made by the current rules.
+    rows = [r for r in rows if "APEX_47_AUTO_GRADER" not in str(r["metadata_json"])
+            or trade_grading.RULES in str(r["metadata_json"])]
     n = len(rows)
     wins = sum(int(r["won"]) for r in rows)
     losses = n - wins

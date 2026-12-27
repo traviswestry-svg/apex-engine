@@ -203,7 +203,8 @@ def _qualified(row: Mapping[str, Any], *, as_of: datetime) -> tuple[dict[str, An
     if (min(entry, final) <= 0 or abs(entry - entry_snap) > .0001 or abs(entry - entry_grade) > .0001
             or abs(expected_move - move) > .00011 or mae > mfe or move < mae - .00011 or move > mfe + .00011
             or grade.get("direction_correct") is not (expected_move > 0)
-            or grade.get("won") is not (expected_move > 0)):
+            or grade.get("won") is not ((_num(grade.get("net_points")) or 0.0) > 0 if "grade_rules" in grade
+                                        else expected_move > 0)):
         return None, "INCONSISTENT_GOVERNED_OUTCOME"
     ido = _mapping(snap.get("institutional_decision_object"))
     setup = snap.get("setup") or ido.get("strategy") or ido.get("playbook")

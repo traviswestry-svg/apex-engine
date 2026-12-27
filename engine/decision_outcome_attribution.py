@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from . import trade_grading
 from .canonical_persistence import connection as canonical_connection
 from .evidence_pipeline import DEFAULT_DB, price_window_complete
 
@@ -238,17 +239,19 @@ def grade_pending(path: str | Path = DEFAULT_DB, horizon_seconds: int = DEFAULT_
                 move = directional[-1]
                 mfe = max(directional)
                 mae = min(directional)
-                won = move > 0
+                result = trade_grading.grade(entry, direction, vals)
+                won = result["won"]
                 action_class = _u(row["action_class"])
                 missed = None
                 protective = None
                 if action_class == "ABSTAIN":
-                    missed = bool(mfe >= MISSED_MFE_THRESHOLD_POINTS and move > 0)
-                    protective = bool(move <= 0 or mfe < MISSED_MFE_THRESHOLD_POINTS)
+                    missed = bool(mfe >= MISSED_MFE_THRESHOLD_POINTS and won)
+                    protective = not missed
                 snapshot = _snapshot_for_decision(conn, str(row["decision_id"]))
                 quality = _entry_quality(snapshot, mfe, mae) if action_class == "ACTIONABLE" else "NOT_APPLICABLE"
                 outcome = {
-                    "won": won, "directional_move": round(move, 4), "mfe": round(mfe, 4), "mae": round(mae, 4),
+                    "won": won, "net_points": result["net_points"], "exit_reason": result["exit_reason"],
+                    "grade_rules": result["grade_rules"], "directional_move": round(move, 4), "mfe": round(mfe, 4), "mae": round(mae, 4),
                     "horizon_seconds": horizon_seconds, "action_class": action_class,
                     "counterfactual": action_class == "ABSTAIN", "missed_opportunity": missed,
                     "protective_abstention": protective, "entry_quality": quality,
@@ -374,7 +377,7 @@ def summary(path: str | Path = DEFAULT_DB) -> Dict[str, Any]:
                 g["blocked_graded_abstentions"] += 1
                 g["missed_after_block"] += int(r["missed_opportunity"] or 0)
                 g["protected_after_block"] += int(r["protective_abstention"] or 0)
-            if not blocked and r["action_class"] == "ACTIONABLE":
+            if not blocked and r["action_class"] == "ACTIONABLE" and trade_grading.RULES in str(r["outcome_json"]):
                 g["passed_actionable"] += 1
                 g["wins_after_pass"] += int(r["won"] or 0)
     gate_rows = []

@@ -312,8 +312,9 @@ def _gamma_wall_interaction(
     put_wall:   float,
     zero_gamma: float,
     gex_score:  float,
+    direction:  str = "UNKNOWN",
 ) -> Dict[str, Any]:
-    """Determine how price is interacting with dealer gamma walls."""
+    """Score how price's position at the dealer gamma walls suits a trade in ``direction``."""
     if price <= 0 or call_wall <= 0 or put_wall <= 0:
         return {"score": 50, "interaction": "UNKNOWN", "note": "Gamma wall data unavailable."}
 
@@ -321,23 +322,32 @@ def _gamma_wall_interaction(
     dist_put  = price - put_wall
     dist_flip = abs(price - zero_gamma) if zero_gamma > 0 else 999
 
-    # Is price trapped between walls, testing a wall, or breaking through?
+    neg = gex_score < 40
+
+    def _toward(up: bool, with_it: float, against: float) -> float:
+        """Same score for a call at the call wall as for a put at the put wall."""
+        if direction not in ("BULLISH", "BEARISH"):
+            return 50
+        return with_it if (direction == "BULLISH") == up else against
+
+    # Testing: the wall is in the way of a trade toward it. Breaking: momentum in
+    # negative gamma; in positive gamma the move may be rejected.
     if dist_call < 3 and dist_call > 0:
         interaction = "TESTING_CALL_WALL"
-        score       = 45   # resistance approaching — reduce bullish score
+        score       = _toward(True, 45, 55)
         note        = f"Price within {dist_call:.1f} pts of Call Wall ({call_wall:.2f}). Expect resistance. Wall hold probability high in positive gamma."
     elif dist_call <= 0:
         interaction = "BREAKING_CALL_WALL"
-        score       = 80 if gex_score < 40 else 55  # in neg gamma = momentum, pos gamma = may reject
-        note        = f"Price has crossed Call Wall ({call_wall:.2f}). In {'negative' if gex_score < 40 else 'positive'} gamma — {'momentum expected.' if gex_score < 40 else 'watch for rejection back below wall.'}"
+        score       = _toward(True, 80, 25) if neg else _toward(True, 55, 45)
+        note        = f"Price has crossed Call Wall ({call_wall:.2f}). In {'negative' if neg else 'positive'} gamma — {'momentum expected.' if neg else 'watch for rejection back below wall.'}"
     elif dist_put < 3 and dist_put > 0:
         interaction = "TESTING_PUT_WALL"
-        score       = 55   # support approaching — potential bounce
+        score       = _toward(False, 45, 55)
         note        = f"Price within {dist_put:.1f} pts of Put Wall ({put_wall:.2f}). Expect support. Responsive buyers likely active here."
     elif dist_put <= 0:
         interaction = "BREAKING_PUT_WALL"
-        score       = 25 if gex_score < 40 else 50
-        note        = f"Price has broken below Put Wall ({put_wall:.2f}). {'Momentum selling expected.' if gex_score < 40 else 'Watch for support at next level.'}"
+        score       = _toward(False, 80, 25) if neg else _toward(False, 55, 45)
+        note        = f"Price has broken below Put Wall ({put_wall:.2f}). {'Momentum selling expected.' if neg else 'Watch for support at next level.'}"
     elif dist_flip < 5:
         interaction = "AT_GAMMA_FLIP"
         score       = 50
@@ -486,8 +496,9 @@ def build_execution_intelligence(
     m3_absorb   = _liquidity_absorption(net_prem, price_chg)
     m4_exhaust  = _exhaustion_detection(sweep_count, 0.0, price_chg, flow_bias)
     m5_delta    = _delta_acceleration(delta_score_history or [50.0])
-    m6_auction  = _auction_acceptance(ai, ms, _trade_direction(ii.get("decision_state"), flow_bias))
-    m7_wall     = _gamma_wall_interaction(price, call_wall, put_wall, zero_gamma, gex_score)
+    trade_dir   = _trade_direction(ii.get("decision_state"), flow_bias)
+    m6_auction  = _auction_acceptance(ai, ms, trade_dir)
+    m7_wall     = _gamma_wall_interaction(price, call_wall, put_wall, zero_gamma, gex_score, trade_dir)
 
     residual_direction = "BULLISH" if flow_bias.upper() in ("BULLISH", "CALL", "BUYING") else "BEARISH" if flow_bias.upper() in ("BEARISH", "PUT", "SELLING") else "UNKNOWN"
     previous_residual = fs.get("residual_pressure_memory") if isinstance(fs.get("residual_pressure_memory"), dict) else None
