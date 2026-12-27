@@ -149,9 +149,7 @@ This reference is generated from the authoritative registry in `engine/configura
 | `PORT` | APPLICATION | OPTIONAL | — | integer | — | No | APEX runtime setting used by application components. | `<value>` |
 | `POSITION_MONITOR_ENABLED` | FEATURE_FLAGS | OPTIONAL | — | boolean | true, false | No | APEX runtime setting used by feature flags components. | `<value>` |
 | `PREBREAKOUT_DISTANCE_PCT` | APPLICATION | OPTIONAL | — | number | — | No | APEX runtime setting used by application components. | `<value>` |
-| `PREMIUM_GRADE_DEADBAND_PTS` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `PREMIUM_NO_PREMIUM_BID` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
-| `PREMIUM_SETTLE_HOUR_ET` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `QUANTDATA_API_KEY` | MARKET_DATA | CONDITIONAL | — | string | — | Yes | QuantData order-flow credential. | `[REDACTED_SECRET]` |
 | `QUANTDATA_BASE_URL` | MARKET_DATA | OPTIONAL | — | string | — | No | APEX runtime setting used by market data components. | `<value>` |
 | `QUANTDATA_NEWS_ENABLED` | MARKET_DATA | OPTIONAL | — | boolean | true, false | No | APEX runtime setting used by market data components. | `<value>` |
@@ -180,7 +178,6 @@ This reference is generated from the authoritative registry in `engine/configura
 | `SPINE_DB_PATH` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `SPINE_ENABLED` | FEATURE_FLAGS | OPTIONAL | — | boolean | true, false | No | APEX runtime setting used by feature flags components. | `<value>` |
 | `SPINE_LOG_WHEN_CLOSED` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
-| `SPINE_MAX_HOLD_MIN` | APPLICATION | OPTIONAL | — | integer | — | No | APEX runtime setting used by application components. | `<value>` |
 | `SPINE_MIN_STAGE` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `STATIC_TICKERS_EXTRA` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `STORY_ENABLED` | FEATURE_FLAGS | OPTIONAL | — | boolean | true, false | No | APEX runtime setting used by feature flags components. | `<value>` |
@@ -196,6 +193,7 @@ This reference is generated from the authoritative registry in `engine/configura
 | `TRADE_FLAT_BY_ET` | RISK | OPTIONAL | 11:55 | string | — | No | Time (HH:MM ET) by which every APEX position is closed. | `11:55` |
 | `TRADE_MAX_HOLD_SEC` | RISK | OPTIONAL | 300 | number | — | No | Seconds after the first fill when APEX closes a position. | `300` |
 | `TRADE_ENTRY_TTL_SEC` | RISK | OPTIONAL | 120 | number | — | No | Seconds an unfilled entry may wait before APEX cancels it. | `120` |
+| `GRADE_COST_POINTS` | RISK | OPTIONAL | 0.8 | number | — | No | SPX points taken off every graded trade for the option spread and fees. | `0.8` |
 | `APEX_PAPER_TRADING` | EXECUTION | OPTIONAL | false | boolean | — | No | Practice orders filled from live quotes. Ignored while either real-order switch is on. | `false` |
 | `APEX_PAPER_COST_PER_CONTRACT` | EXECUTION | OPTIONAL | 1.20 | number | — | No | Dollars charged per contract per side on paper fills. | `1.20` |
 | `APEX_PAPER_DB` | DATABASE | OPTIONAL | /data/apex_paper_trading.db | string | — | No | SQLite file holding paper orders and results. | `/data/apex_paper_trading.db` |

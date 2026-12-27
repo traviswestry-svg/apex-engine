@@ -275,6 +275,7 @@ def test_opening_range_bear_call_confirmation():
 
 # ── 7.6.0 spine hooks: settlement grading + dispatch ────────────────────────
 import datetime as _dt
+import json as _json
 from zoneinfo import ZoneInfo as _ZI
 
 import engine.premium_strategy_routes as _psr
@@ -282,50 +283,9 @@ import engine.premium_strategy_routes as _psr
 _EASTERN = _ZI("America/New_York")
 
 
-def _settle(strategy, legs, close_px):
-    return _psr._settle_structure(strategy, legs, close_px)
-
-
-def test_settle_bull_put_win_and_loss():
-    legs = {"sell_leg": 6270, "buy_leg": 6260, "width": 10, "entry_credit": 1.94}
-    pnl, _ = _settle("BULL_PUT_CREDIT_SPREAD", legs, 6300)   # OTM → keep credit
-    assert round(pnl, 2) == 1.94
-    pnl, _ = _settle("BULL_PUT_CREDIT_SPREAD", legs, 6255)   # through long → max loss
-    assert round(pnl, 2) == -8.06
-
-
-def test_settle_bear_call_win_and_loss():
-    legs = {"sell_leg": 6330, "buy_leg": 6340, "width": 10, "entry_credit": 1.49}
-    assert round(_settle("BEAR_CALL_CREDIT_SPREAD", legs, 6300)[0], 2) == 1.49
-    assert round(_settle("BEAR_CALL_CREDIT_SPREAD", legs, 6345)[0], 2) == -8.51
-
-
-def test_settle_debit_call_win_and_loss():
-    legs = {"buy_leg": 6295, "sell_leg": 6305, "width": 10, "entry_debit": 5.71}
-    assert round(_settle("DEBIT_CALL_SPREAD", legs, 6320)[0], 2) == 4.29   # full width
-    assert round(_settle("DEBIT_CALL_SPREAD", legs, 6296)[0], 2) == -4.71  # barely ITM
-
-
-def test_settle_debit_put_win_and_loss():
-    legs = {"buy_leg": 6300, "sell_leg": 6290, "width": 10, "entry_debit": 4.0}
-    assert round(_settle("DEBIT_PUT_SPREAD", legs, 6280)[0], 2) == 6.0
-    assert round(_settle("DEBIT_PUT_SPREAD", legs, 6299)[0], 2) == -3.0
-
-
-def test_settle_condor_win_and_loss():
-    legs = {"put_short": 6270, "put_long": 6260, "call_short": 6330, "call_long": 6340,
-            "width": 10, "entry_credit": 2.72}
-    assert round(_settle("IRON_CONDOR", legs, 6300)[0], 2) == 2.72   # inside both
-    assert round(_settle("IRON_CONDOR", legs, 6345)[0], 2) == -7.28  # call side breached
-
-
-def test_settle_missing_legs_returns_none():
-    pnl, reason = _settle("BULL_PUT_CREDIT_SPREAD", {}, 6300)
-    assert pnl is None and "missing" in reason
-
-
 def _fresh_db(tmp_path):
     """Point the routes module at a throwaway DB and initialise it."""
+    tmp_path.mkdir(exist_ok=True)
     _psr._DB_PATH = str(tmp_path / "premium_test.db")
     _psr._DB_READY = False
     _psr._LAST_DISPATCH.clear()
@@ -333,91 +293,61 @@ def _fresh_db(tmp_path):
     assert _psr._DB_READY
 
 
-def test_grade_settles_logged_recommendation(tmp_path):
+_REC = _dt.datetime(2026, 7, 14, 14, 0, tzinfo=_dt.timezone.utc)      # 10:00 ET
+
+
+def _log(strategy="BULL_PUT_CREDIT_SPREAD", entry=1.90, basis="live_chain_executable", **legs):
+    legs = {"sell_leg": 6270, "buy_leg": 6260, "width": 10, "entry_credit": entry, "pricing_basis": basis, **legs}
+    with _psr._conn() as c:
+        c.execute("INSERT INTO premium_recommendations (ts, session_date, ticker, strategy, vix_regime, legs_json) "
+                  "VALUES (?,?,?,?,?,?)", (_REC.isoformat(), "2026-07-14", "SPX", strategy, "HIGH", _json.dumps(legs)))
+
+
+def _book(quotes, age=2):
+    return lambda symbol, expiration, side: [
+        {"strike": float(k), "optionType": s, "bid": b, "ask": a, "expiration": expiration, "quote_age_seconds": age}
+        for (k, s), (b, a) in quotes.items() if s == side]
+
+
+def _grade_at(seconds, fetcher=None):
+    n = _psr.grade_due_recommendations(fetcher, lambda: (_REC + _dt.timedelta(seconds=seconds)).astimezone(_EASTERN))
+    with _psr._conn() as c:
+        return n, *tuple(c.execute("SELECT outcome, outcome_pnl FROM premium_recommendations").fetchone())
+
+
+_PUTS = {(6270, "PUT"): (2.0, 2.2), (6260, "PUT"): (0.8, 0.9)}
+
+
+def test_credit_spread_is_graded_at_the_quotes_five_minutes_later(tmp_path):
+    _fresh_db(tmp_path); _log()
+    assert _grade_at(290, _book(_PUTS)) == (0, None, None)
+    # Buy back at 2.20, sell the wing at 0.80: +1.90 - 1.40 = $50, less 4 fees of $1.20.
+    assert _grade_at(310, _book(_PUTS)) == (1, "WIN", 45.2)
+
+
+def test_debit_spread_and_condor_close_every_leg(tmp_path):
     _fresh_db(tmp_path)
-    # A bull put logged earlier today, session not yet marked graded.
-    now_et = _dt.datetime(2026, 7, 14, 16, 30, tzinfo=_EASTERN)   # past cash close
-    sess = now_et.date().isoformat()
-    rec_utc = _dt.datetime(2026, 7, 14, 17, 0, tzinfo=_dt.timezone.utc)  # 13:00 ET
-    panel = {"strategy": "BULL_PUT_CREDIT_SPREAD", "premium_kind": "CREDIT",
-             "confidence": 88, "vix": 24, "vix_regime": "HIGH", "case": "CASE_2",
-             "legs": {"sell_leg": 6270, "buy_leg": 6260, "width": 10,
-                      "entry_credit": 1.94, "pop": 0.84}}
-    # Insert with a controlled ts by patching the log to our rec time.
-    import engine.premium_strategy_routes as m
-    orig_now = m._dt.datetime
-    with m._conn() as c:
-        c.execute("INSERT INTO premium_recommendations "
-                  "(ts, session_date, ticker, strategy, premium_kind, confidence, vix, "
-                  "vix_regime, case_label, pop, spot, legs_json, outcome) "
-                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
-                  (rec_utc.isoformat(), sess, "SPX", "BULL_PUT_CREDIT_SPREAD", "CREDIT",
-                   88, 24, "HIGH", "CASE_2", 0.84, 6300,
-                   '{"sell_leg":6270,"buy_leg":6260,"width":10,"entry_credit":1.94}'))
-        c.commit()
-
-    # Bars that close at 6300 (short put OTM → win).
-    def fake_bars(ticker, mult=5, days=5):
-        out = []
-        t = _dt.datetime(2026, 7, 14, 17, 0, tzinfo=_dt.timezone.utc)
-        px = 6300
-        for _ in range(30):
-            ms = int(t.timestamp() * 1000)
-            out.append({"t": ms, "o": px, "h": px + 2, "l": px - 2, "c": px})
-            t += _dt.timedelta(minutes=5)
-        return out
-
-    n = _psr.grade_due_recommendations(fake_bars, lambda: now_et)
-    assert n == 1
-    with _psr._conn() as c:
-        row = c.execute("SELECT outcome, outcome_pnl FROM premium_recommendations").fetchone()
-    assert row["outcome"] == "WIN"
-    assert round(row["outcome_pnl"], 0) == 194   # 1.94 * 100
+    _log("DEBIT_CALL_SPREAD", -5.0, buy_leg=6300, sell_leg=6310)
+    calls = {(6300, "CALL"): (9.0, 9.4), (6310, "CALL"): (4.0, 4.3)}
+    assert _grade_at(310, _book(calls)) == (1, "LOSS", -34.8)               # sells for 4.70 what cost 5.00
+    _fresh_db(tmp_path / "b")
+    _log("IRON_CONDOR", 2.0, put_short=6270, put_long=6260, call_short=6330, call_long=6340)
+    condor = {**_PUTS, (6330, "CALL"): (1.0, 1.1), (6340, "CALL"): (0.4, 0.5)}
+    assert _grade_at(310, _book(condor)) == (1, "LOSS", -19.6)              # 2.00 - 1.40 - 0.70, less $9.60
 
 
-def test_grade_before_close_leaves_open(tmp_path):
-    _fresh_db(tmp_path)
-    # 11:00 ET on the session date → before cash close, nothing is ready.
-    early_et = _dt.datetime(2026, 7, 14, 11, 0, tzinfo=_EASTERN)
-    with _psr._conn() as c:
-        c.execute("INSERT INTO premium_recommendations "
-                  "(ts, session_date, ticker, strategy, premium_kind, confidence, "
-                  "vix_regime, pop, legs_json, outcome) VALUES (?,?,?,?,?,?,?,?,?,NULL)",
-                  (_dt.datetime(2026,7,14,15,0,tzinfo=_dt.timezone.utc).isoformat(),
-                   "2026-07-14", "SPX", "BULL_PUT_CREDIT_SPREAD", "CREDIT", 80, "HIGH", 0.8,
-                   '{"sell_leg":6270,"buy_leg":6260,"width":10,"entry_credit":1.9}'))
-        c.commit()
-    graded = _psr.grade_due_recommendations(lambda *a, **k: [], lambda: early_et)
-    assert graded == 0
-    with _psr._conn() as c:
-        assert c.execute("SELECT outcome FROM premium_recommendations").fetchone()["outcome"] is None
+def test_no_result_is_invented_without_live_quotes(tmp_path):
+    for sub, fetcher in enumerate((None, _book({}), _book(_PUTS, age=900), _book({**_PUTS, (6260, "PUT"): (None, 0.9)}))):
+        _fresh_db(tmp_path / str(sub)); _log()
+        assert _grade_at(310, fetcher) == (0, None, None)                   # tries again
+        assert _grade_at(500, fetcher) == (1, "NO_DATA", None)
+    _fresh_db(tmp_path / "model"); _log(basis="modeled_from_expected_move")
+    assert _grade_at(310, _book(_PUTS)) == (1, "NO_DATA", None)
 
 
-def test_grade_scratches_no_trade_and_holds_missing_bars(tmp_path):
-    _fresh_db(tmp_path)
-    post_close = _dt.datetime(2026, 7, 14, 16, 30, tzinfo=_EASTERN)  # ready
-    with _psr._conn() as c:
-        # NO_TRADE — no position → SCRATCH even without bars.
-        c.execute("INSERT INTO premium_recommendations "
-                  "(ts, session_date, ticker, strategy, premium_kind, confidence, "
-                  "vix_regime, outcome) VALUES (?,?,?,?,?,?,?,NULL)",
-                  (_dt.datetime(2026,7,14,14,0,tzinfo=_dt.timezone.utc).isoformat(),
-                   "2026-07-14", "SPX", "NO_TRADE", "NONE", 40, "MID"))
-        # A real structure but no bars available yet, fresh → left open to retry.
-        c.execute("INSERT INTO premium_recommendations "
-                  "(ts, session_date, ticker, strategy, premium_kind, confidence, "
-                  "vix_regime, pop, legs_json, outcome) VALUES (?,?,?,?,?,?,?,?,?,NULL)",
-                  (_dt.datetime(2026,7,14,15,0,tzinfo=_dt.timezone.utc).isoformat(),
-                   "2026-07-14", "SPX", "BULL_PUT_CREDIT_SPREAD", "CREDIT", 80, "HIGH", 0.8,
-                   '{"sell_leg":6270,"buy_leg":6260,"width":10,"entry_credit":1.9}'))
-        c.commit()
-    graded = _psr.grade_due_recommendations(lambda *a, **k: [], lambda: post_close)
-    with _psr._conn() as c:
-        rows = {r["strategy"]: r["outcome"] for r in
-                c.execute("SELECT strategy, outcome FROM premium_recommendations")}
-    assert rows["NO_TRADE"] == "SCRATCH"           # no position, closed out
-    assert rows["BULL_PUT_CREDIT_SPREAD"] is None  # no bars → retry later
-    assert graded == 1
+def test_stand_aside_is_closed_without_a_position(tmp_path):
+    _fresh_db(tmp_path); _log("NO_TRADE")
+    assert _grade_at(5) == (1, "SCRATCH", 0.0)
 
 
 def test_dispatch_fires_once_per_change(tmp_path):
@@ -540,37 +470,6 @@ def test_alert_survives_missing_fields():
     # A sparse legs dict must not raise — alerts are dispatched from the bus cycle.
     t = _alert("BULL_PUT_CREDIT_SPREAD", "Bull Put Credit Spread", {})
     assert "APEX ALERT" in t and "--" in t
-
-
-def test_staleness_check_uses_the_injected_clock_not_wall_time(tmp_path):
-    """Regression: the staleness rule read datetime.now() while the function was
-    handed a clock, so it fired on real elapsed time regardless of the caller's
-    clock. The test below passed when authored and began failing two days later,
-    mid-session, with no code change."""
-    _fresh_db(tmp_path)
-    rec_ts = _dt.datetime(2026, 7, 14, 15, 0, tzinfo=_dt.timezone.utc)
-    with _psr._conn() as c:
-        c.execute("INSERT INTO premium_recommendations "
-                  "(ts, session_date, ticker, strategy, premium_kind, confidence, "
-                  "vix_regime, pop, legs_json, outcome) VALUES (?,?,?,?,?,?,?,?,?,NULL)",
-                  (rec_ts.isoformat(), "2026-07-14", "SPX", "BULL_PUT_CREDIT_SPREAD",
-                   "CREDIT", 80, "HIGH", 0.8,
-                   '{"sell_leg":6270,"buy_leg":6260,"width":10,"entry_credit":1.9}'))
-        c.commit()
-
-    def _outcome():
-        with _psr._conn() as c:
-            return c.execute("SELECT outcome FROM premium_recommendations").fetchone()[0]
-
-    # Clock says 30 minutes after the close -> fresh -> hold open for retry.
-    fresh = _dt.datetime(2026, 7, 14, 16, 30, tzinfo=_EASTERN)
-    _psr.grade_due_recommendations(lambda *a, **k: [], lambda: fresh)
-    assert _outcome() is None, "a fresh record must be retried, whatever the wall clock says"
-
-    # Clock advanced past the 2-day window -> stale -> scratched.
-    stale = _dt.datetime(2026, 7, 17, 10, 0, tzinfo=_EASTERN)
-    _psr.grade_due_recommendations(lambda *a, **k: [], lambda: stale)
-    assert _outcome() == "SCRATCH"
 
 
 def test_dispatch_refuses_to_alert_without_a_chain_price(tmp_path):

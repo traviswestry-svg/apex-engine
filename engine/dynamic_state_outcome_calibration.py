@@ -344,7 +344,7 @@ def _aggregate(conn, field: str, min_sample: int) -> list[Dict[str, Any]]:
     out = []
     for key, vals in sorted(buckets.items()):
         n = len(vals)
-        wins = sum(1 for x in vals if _b(x.get("won") or x.get("direction_correct")))
+        wins = sum(1 for x in vals if _b(x.get("won", x.get("direction_correct"))))
         moves = [_f(x.get("directional_move")) for x in vals]
         mfes = [_f(x.get("mfe")) for x in vals]
         maes = [_f(x.get("mae")) for x in vals]

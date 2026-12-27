@@ -25,17 +25,15 @@ grading are driven from the same server-side spine the directional signals use:
     on change regardless of whether Telegram is enabled, so the scorecard fills
     even with alerts off.
 
-  * grade_due_recommendations(get_intraday_bars, now_et_provider, ...) is called
-    from scanner_loop alongside signal_evaluator.mark_due_signals. It settles
-    each logged 0DTE structure at cash close from SPX bars and writes
-    WIN/LOSS/SCRATCH + realized P&L back to the row — the same price-sampling
-    spine, applied to structures instead of directional points.
+  * grade_due_recommendations(chain_fetcher, now_et_provider, ...) is called from
+    scanner_loop alongside signal_evaluator.mark_due_signals. It prices each logged
+    structure at the live bid/ask five minutes after entry and writes the result
+    after fees back to the row.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import json as _json
-import math as _math
 import os
 import sqlite3
 from engine.canonical_persistence import connect as canonical_sqlite_connect
@@ -44,6 +42,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from flask import jsonify, request
 
+from .brokers.paper_adapter import cost_per_contract
+from .premium_chain_pricing import LIVE_BASIS, _Chain, _leg_price, _leg_spec
 from .premium_strategy import build_premium_strategy
 
 try:
@@ -84,9 +84,10 @@ _DEBIT = {"DEBIT_CALL_SPREAD", "DEBIT_PUT_SPREAD"}
 _CONDOR = "IRON_CONDOR"
 _NO_TRADE = "NO_TRADE"
 
-# Grading deadband: |P&L| below this (in points) is a SCRATCH, not a win/loss.
-_GRADE_DEADBAND_PTS = float(os.getenv("PREMIUM_GRADE_DEADBAND_PTS", "0.05"))
-_SETTLE_HOUR_ET = int(os.getenv("PREMIUM_SETTLE_HOUR_ET", "16"))  # cash close
+_HOLD_SECONDS = 300                 # how long APEX holds a position
+_EXIT_GRACE_SECONDS = 180           # the scanner looks about every 90 seconds
+_MAX_QUOTE_AGE_SECONDS = 20
+_GRADE_RULES = "apex.premium_grade.v2:live-exit-5m"
 
 
 def _conn() -> sqlite3.Connection:
@@ -118,8 +119,8 @@ def _init_db() -> None:
                        pop           REAL,
                        spot          REAL,
                        legs_json     TEXT,
-                       outcome       TEXT,   -- NULL until graded: WIN | LOSS | SCRATCH
-                       outcome_pnl   REAL,   -- realized $ per 1 contract (modeled at expiry)
+                       outcome       TEXT,   -- NULL until graded: WIN | LOSS | NO_DATA | SCRATCH (no trade)
+                       outcome_pnl   REAL,   -- net $ per spread, at the live exit quotes
                        outcome_notes TEXT,
                        outcome_ts    TEXT
                    )"""
@@ -128,7 +129,7 @@ def _init_db() -> None:
             existing = {r["name"] for r in c.execute("PRAGMA table_info(premium_recommendations)")}
             for col, decl in (
                 ("session_date", "TEXT"), ("spot", "REAL"), ("legs_json", "TEXT"),
-                ("outcome_pnl", "REAL"), ("outcome_notes", "TEXT"),
+                ("outcome_pnl", "REAL"), ("outcome_notes", "TEXT"), ("grade_rules", "TEXT"),
             ):
                 if col not in existing:
                     c.execute(f"ALTER TABLE premium_recommendations ADD COLUMN {col} {decl}")
@@ -399,7 +400,7 @@ def dispatch_and_log(
         return out
 
 
-# ── Outcome grading (0DTE settlement over SPX bars) ─────────────────────────
+# ── Outcome grading (live quotes at the five-minute exit) ───────────────────
 def _safe_float(x: Any) -> Optional[float]:
     try:
         if x is None:
@@ -421,66 +422,6 @@ def _parse_iso_utc(s: str) -> Optional[_dt.datetime]:
         return None
 
 
-def _clamp(x: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, x))
-
-
-def _settle_structure(strategy: str, legs: Dict[str, Any],
-                      close_px: float) -> Tuple[Optional[float], str]:
-    """Return (pnl_points_per_contract, detail) for a 0DTE structure at cash close.
-
-    Modeled expiry settlement: intrinsic value of each leg at the settlement print,
-    netted against the entry credit/debit. Positive credit structures keep credit
-    when short strikes finish OTM; debit structures realize intrinsic minus debit.
-    Returns (None, reason) when the structure can't be settled (missing strikes).
-    """
-    width = _safe_float(legs.get("width")) or 10.0
-    if strategy == "BULL_PUT_CREDIT_SPREAD":
-        short_put = _safe_float(legs.get("sell_leg"))
-        credit = _safe_float(legs.get("entry_credit"))
-        if short_put is None or credit is None:
-            return None, "missing bull-put legs"
-        loss = _clamp(short_put - close_px, 0.0, width)   # ITM depth, capped at width
-        pnl = credit - loss
-        return pnl, f"close {close_px:.2f} vs short put {short_put:.2f}; credit {credit:.2f} − ITM {loss:.2f}"
-    if strategy == "BEAR_CALL_CREDIT_SPREAD":
-        short_call = _safe_float(legs.get("sell_leg"))
-        credit = _safe_float(legs.get("entry_credit"))
-        if short_call is None or credit is None:
-            return None, "missing bear-call legs"
-        loss = _clamp(close_px - short_call, 0.0, width)
-        pnl = credit - loss
-        return pnl, f"close {close_px:.2f} vs short call {short_call:.2f}; credit {credit:.2f} − ITM {loss:.2f}"
-    if strategy == "DEBIT_CALL_SPREAD":
-        long_call = _safe_float(legs.get("buy_leg"))
-        debit = _safe_float(legs.get("entry_debit"))
-        if long_call is None or debit is None:
-            return None, "missing debit-call legs"
-        value = _clamp(close_px - long_call, 0.0, width)
-        pnl = value - debit
-        return pnl, f"close {close_px:.2f} vs long call {long_call:.2f}; value {value:.2f} − debit {debit:.2f}"
-    if strategy == "DEBIT_PUT_SPREAD":
-        long_put = _safe_float(legs.get("buy_leg"))
-        debit = _safe_float(legs.get("entry_debit"))
-        if long_put is None or debit is None:
-            return None, "missing debit-put legs"
-        value = _clamp(long_put - close_px, 0.0, width)
-        pnl = value - debit
-        return pnl, f"close {close_px:.2f} vs long put {long_put:.2f}; value {value:.2f} − debit {debit:.2f}"
-    if strategy == _CONDOR:
-        put_short = _safe_float(legs.get("put_short"))
-        call_short = _safe_float(legs.get("call_short"))
-        credit = _safe_float(legs.get("entry_credit"))
-        if put_short is None or call_short is None or credit is None:
-            return None, "missing condor legs"
-        put_loss = _clamp(put_short - close_px, 0.0, width)
-        call_loss = _clamp(close_px - call_short, 0.0, width)
-        pnl = credit - put_loss - call_loss
-        return pnl, (f"close {close_px:.2f} inside {put_short:.2f}/{call_short:.2f}? "
-                     f"credit {credit:.2f} − put ITM {put_loss:.2f} − call ITM {call_loss:.2f}")
-    return None, f"unsupported structure {strategy}"
-
-
 def _persist_outcome(row_id: int, label: str, pnl: Optional[float], notes: str,
                      on_marked: Optional[Callable[[int, Dict[str, Any]], None]] = None) -> None:
     try:
@@ -488,8 +429,8 @@ def _persist_outcome(row_id: int, label: str, pnl: Optional[float], notes: str,
         with _conn() as c:
             c.execute(
                 "UPDATE premium_recommendations SET outcome=?, outcome_pnl=?, "
-                "outcome_notes=?, outcome_ts=? WHERE id=?",
-                (label, pnl, notes, ts, row_id),
+                "outcome_notes=?, outcome_ts=?, grade_rules=? WHERE id=?",
+                (label, pnl, notes, ts, _GRADE_RULES, row_id),
             )
             c.commit()
         if on_marked:
@@ -499,27 +440,39 @@ def _persist_outcome(row_id: int, label: str, pnl: Optional[float], notes: str,
         print(f"Premium outcome persist failed (non-fatal): {e}", flush=True)
 
 
+def _closing_credit(strategy: str, legs: Dict[str, Any], ticker: str, expiration: str,
+                    chain_fetcher: Any) -> Tuple[Optional[float], int, str]:
+    """What closing the structure pays (negative: costs) at the live bid and ask."""
+    spec = _leg_spec(strategy, legs)
+    if not spec:
+        return None, 0, f"no leg specification for {strategy}"
+    chain, total = _Chain(chain_fetcher), 0.0
+    for action, side, strike in spec:
+        quote = chain.quote(ticker, expiration, side, strike)
+        age = _safe_float((quote or {}).get("quote_age_seconds"))
+        if age is None or not 0 <= age <= _MAX_QUOTE_AGE_SECONDS:
+            return None, len(spec), f"no current quote for {strike:g} {side}"
+        price, warnings = _leg_price(quote, "BUY" if action == "SELL" else "SELL")
+        if price is None:
+            return None, len(spec), f"{strike:g} {side}: {warnings[0]}"
+        total += price if action == "BUY" else -price
+    return total, len(spec), ""
+
+
 def grade_due_recommendations(
-    get_intraday_bars: Callable[..., List[Dict[str, Any]]],
+    chain_fetcher: Optional[Callable[[str, str, str], Any]],
     now_et_provider: Callable[[], _dt.datetime],
     on_marked: Optional[Callable[[int, Dict[str, Any]], None]] = None,
 ) -> int:
-    """Settle every ungraded structure whose session has closed. Returns count graded.
+    """Grade each logged structure at the exit APEX's rules give it: five minutes after
+    entry, at the bid and ask then, after fees. Returns the number closed.
 
-    Mirrors signal_evaluator.mark_due_signals: bars are injected (no Polygon
-    dependency here), NO_TRADE rows are closed as SCRATCH (no position), and a
-    session with no available bars is left for a later pass unless it is stale.
+    Quotes from that moment cannot be fetched later, so a structure that could not be
+    priced in time is NO_DATA. NO_TRADE rows are SCRATCH: there was no position.
     """
     if not _DB_READY:
         return 0
-    try:
-        now_et = now_et_provider()
-    except Exception:
-        now_et = _dt.datetime.now(_dt.timezone.utc)
-    today = now_et.date()
-    # ET→UTC offset from the tz-aware provider (falls back to 0 if naive).
-    offset = now_et.utcoffset() or _dt.timedelta(0)
-
+    now = now_et_provider().astimezone(_dt.timezone.utc)
     try:
         with _conn() as c:
             rows = c.execute(
@@ -529,100 +482,42 @@ def grade_due_recommendations(
     except Exception as e:  # pragma: no cover
         print(f"Premium grade select failed (non-fatal): {e}", flush=True)
         return 0
-    if not rows:
-        return 0
 
-    bars_cache: Dict[str, List[Dict[str, Any]]] = {}
     graded = 0
-
     for r in rows:
-        rec_utc = _parse_iso_utc(r["ts"])
-        sess = r["session_date"] or (rec_utc.astimezone(_dt.timezone.utc).date().isoformat()
-                                     if rec_utc else None)
-        if not rec_utc or not sess:
-            _persist_outcome(r["id"], "SCRATCH", None,
-                             "No timestamp/session — cannot settle.", on_marked)
-            graded += 1
-            continue
-        try:
-            sess_date = _dt.date.fromisoformat(sess)
-        except ValueError:
-            _persist_outcome(r["id"], "SCRATCH", None, "Bad session_date.", on_marked)
-            graded += 1
-            continue
-
-        # Ready only once the session has settled (past cash close).
-        ready = (today > sess_date) or (
-            today == sess_date and now_et.hour >= _SETTLE_HOUR_ET)
-        if not ready:
-            continue
-
         strategy = r["strategy"] or _NO_TRADE
+        opened = _parse_iso_utc(r["ts"])
+        held = (now - opened).total_seconds() if opened else float("inf")
         if strategy == _NO_TRADE:
-            _persist_outcome(r["id"], "SCRATCH", 0.0,
-                             "Stand-aside (no position to settle).", on_marked)
+            _persist_outcome(r["id"], "SCRATCH", 0.0, "Stand-aside (no position).", on_marked)
             graded += 1
             continue
-
-        ticker = r["ticker"] or "SPX"
-        if ticker not in bars_cache:
-            try:
-                bars_cache[ticker] = get_intraday_bars(ticker, 5, 5)  # 5-min, ~5d back
-            except Exception as e:
-                print(f"Premium grade bar fetch failed for {ticker}: {e}", flush=True)
-                bars_cache[ticker] = []
-        allbars = bars_cache[ticker]
-
-        # Window: from rec time to session cash close (naive-UTC ms).
-        close_et_naive = _dt.datetime.combine(sess_date, _dt.time(_SETTLE_HOUR_ET, 0))
-        close_utc = (close_et_naive - offset).replace(tzinfo=_dt.timezone.utc)
-        start_ms = int(rec_utc.timestamp() * 1000)
-        end_ms = int(close_utc.timestamp() * 1000)
-        fwd = [b for b in allbars
-               if (_safe_float(b.get("t")) is not None
-                   and start_ms <= _safe_float(b.get("t")) <= end_ms)]
-
-        if not fwd:
-            # No bars yet — retry later, unless the session is > 2 days stale.
-            # Uses the INJECTED clock (now_et, resolved above from now_et_provider),
-            # not datetime.now(): this function already takes a clock so it can be
-            # tested and replayed deterministically, and reading the wall clock here
-            # made the staleness rule fire on real elapsed time regardless of the
-            # clock the caller supplied.
-            if rec_utc < now_et.astimezone(_dt.timezone.utc) - _dt.timedelta(days=2):
-                _persist_outcome(r["id"], "SCRATCH", None,
-                                 "No settlement bars available (stale).", on_marked)
-                graded += 1
+        if held < _HOLD_SECONDS:
             continue
-
-        close_px = _safe_float(fwd[-1].get("c"))
-        if close_px is None:
-            continue
-
-        legs: Dict[str, Any] = {}
         try:
-            legs = _json.loads(r["legs_json"]) if r["legs_json"] else {}
+            legs = _json.loads(r["legs_json"] or "{}") or {}
         except Exception:
             legs = {}
-
-        pnl_pts, detail = _settle_structure(strategy, legs, close_px)
-        if pnl_pts is None:
-            _persist_outcome(r["id"], "SCRATCH", None,
-                             f"Cannot settle: {detail}.", on_marked)
-            graded += 1
-            continue
-
-        if pnl_pts > _GRADE_DEADBAND_PTS:
-            label = "WIN"
-        elif pnl_pts < -_GRADE_DEADBAND_PTS:
-            label = "LOSS"
+        entry = _safe_float(legs.get("entry_credit"))          # negative when it cost money
+        if legs.get("pricing_basis") != LIVE_BASIS or entry is None:
+            closing, problem, final = None, "the entry was not priced from the live chain", True
+        elif held > _HOLD_SECONDS + _EXIT_GRACE_SECONDS:
+            closing, problem, final = None, "no live quotes at the five-minute exit", True
         else:
-            label = "SCRATCH"
-        pnl_dollars = round(pnl_pts * 100.0, 2)  # 1 contract, $100 multiplier
-        notes = f"{label} @ expiry — {detail}. P&L {pnl_dollars:+.0f}/contract ({len(fwd)} bars)."
-        _persist_outcome(r["id"], label, pnl_dollars, notes, on_marked)
+            session = r["session_date"] or opened.astimezone(_EASTERN).date().isoformat()
+            closing, count, problem = _closing_credit(strategy, legs, r["ticker"] or "SPX", session, chain_fetcher)
+            final = False
+        if closing is None:
+            if final:
+                _persist_outcome(r["id"], "NO_DATA", None, f"Not graded: {problem}.", on_marked)
+                graded += 1
+            continue
+        fees = 2 * count * cost_per_contract()
+        pnl = round((entry + closing) * 100.0 - fees, 2)
+        _persist_outcome(r["id"], "WIN" if pnl > 0 else "LOSS", pnl,
+                         f"Entry {entry:+.2f}, exit {closing:+.2f} after {held / 60:.1f} min, "
+                         f"fees ${fees:.2f}: {pnl:+.2f} per spread.", on_marked)
         graded += 1
-
     return graded
 
 
@@ -677,7 +572,7 @@ def register_premium_strategy_routes(
             with _conn() as c:
                 rows = c.execute(
                     "SELECT strategy, premium_kind, vix_regime, confidence, outcome, "
-                    "outcome_pnl FROM premium_recommendations"
+                    "outcome_pnl, grade_rules FROM premium_recommendations"
                 ).fetchall()
 
             by_strategy: Dict[str, Dict[str, Any]] = {}
@@ -687,7 +582,7 @@ def register_premium_strategy_routes(
             for r in rows:
                 s = r["strategy"] or "UNKNOWN"
                 reg = r["vix_regime"] or "MID"
-                oc = r["outcome"]
+                oc = r["outcome"] if r["grade_rules"] == _GRADE_RULES else None
                 pnl = r["outcome_pnl"] if r["outcome_pnl"] is not None else 0.0
                 for bucket, key in ((by_strategy, s), (by_regime, reg)):
                     b = bucket.setdefault(key, {"count": 0, "wins": 0, "losses": 0,
@@ -719,8 +614,8 @@ def register_premium_strategy_routes(
                 "total": len(rows),
                 "graded": graded,
                 "net_pnl": round(net_pnl, 2),
-                "note": ("Outcomes are settled at cash close from SPX bars; "
-                         "win-rate and net P&L are live once graded."),
+                "note": ("Each structure is priced at the live bid/ask five minutes after "
+                         "entry, after fees. Older results, settled at the 4 PM close, are left out."),
                 "by_strategy": _fmt(by_strategy, "strategy"),
                 "by_regime": _fmt(by_regime, "vix_regime"),
             }})

@@ -53,4 +53,4 @@ def test_no_trade_can_be_observational_but_not_execution_actionable():
 
 def test_observational_grades_do_not_feed_adaptive_learning_source_contract():
     src=Path('engine/outcome_grader.py').read_text()
-    assert "if not bool(snap.get('observational_only'))" in src
+    assert "if _observational(r): return" in src[src.index("def _teach("):src.index("record_outcome(")]

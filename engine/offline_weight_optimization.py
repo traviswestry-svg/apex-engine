@@ -118,6 +118,30 @@ def _search_space(step: float = 0.1) -> List[Dict[str, float]]:
     vals = [round(i / count, 6) for i in range(count + 1)]
     return [{"confidence": v, "conviction": round(1-v, 6)} for v in vals]
 
+def _best(train: Sequence[Mapping[str, Any]], space: Sequence[Dict[str, float]]) -> Dict[str, float]:
+    def rank(w):
+        m = _metrics(train, w)
+        return m["brier_score"], m["log_loss"], -m["accuracy_at_0_5"], w["confidence"]
+    return min(space, key=rank)
+
+def _walk_forward(rows: Sequence[Mapping[str, Any]], space: Sequence[Dict[str, float]], folds: int = 4) -> Dict[str, Any]:
+    """Choose weights on the past only, test them on the next block, then move on.
+
+    The final 20% is left out; it stays the holdout."""
+    usable = list(rows[:int(len(rows) * 0.80)])
+    first = len(usable) // 2
+    size = (len(usable) - first) // folds
+    results = []
+    for k in range(folds if size else 0):
+        start = first + k * size
+        block = usable[start:start + size] if k < folds - 1 else usable[start:]
+        weights = _best(usable[:start], space)
+        chosen, default = _metrics(block, weights), _metrics(block, DEFAULT_WEIGHTS)
+        results.append({"train_count": start, "test_count": len(block), "weights": weights,
+                        "brier_score": chosen["brier_score"], "baseline_brier_score": default["brier_score"]})
+    return {"performed": len(results) == folds, "folds": results,
+            "folds_better_than_baseline": sum(r["brier_score"] < r["baseline_brier_score"] for r in results)}
+
 def run_optimization(*, actor: str = "SYSTEM", step: float = 0.1, create_candidate: bool = True) -> Dict[str, Any]:
     rows = _eligible_rows(); dataset_hash = _dataset_hash(rows)
     if len(rows) < MIN_ROWS:
@@ -131,7 +155,9 @@ def run_optimization(*, actor: str = "SYSTEM", step: float = 0.1, create_candida
     selected, train_metrics, val_metrics = scored[0]
     baseline = {"weights": DEFAULT_WEIGHTS, "train": _metrics(train, DEFAULT_WEIGHTS), "validation": _metrics(val, DEFAULT_WEIGHTS), "test": _metrics(test, DEFAULT_WEIGHTS)}
     candidate_result = {"weights": selected, "train": train_metrics, "validation": val_metrics, "test": _metrics(test, selected)}
+    walk = _walk_forward(rows, space)
     comparison = {
+        "walk_forward": walk,
         "validation_brier_delta": round(candidate_result["validation"]["brier_score"] - baseline["validation"]["brier_score"], 8),
         "test_brier_delta": round(candidate_result["test"]["brier_score"] - baseline["test"]["brier_score"], 8),
         "test_accuracy_delta": round(candidate_result["test"]["accuracy_at_0_5"] - baseline["test"]["accuracy_at_0_5"], 8),
@@ -144,7 +170,7 @@ def run_optimization(*, actor: str = "SYSTEM", step: float = 0.1, create_candida
         candidate_id = reg.get("candidate_id")
         ev = gov.record_offline_evaluation(candidate_id, {
             "dataset_hash": dataset_hash,
-            "methodology": {"look_ahead_guard": True, "walk_forward": True, "selection_metric": "validation_brier_score", "holdout_touched_once": True},
+            "methodology": {"look_ahead_guard": True, "walk_forward": walk["performed"], "selection_metric": "validation_brier_score", "holdout_touched_once": True},
             "splits": manifest,
             "baseline_metrics": baseline,
             "candidate_metrics": candidate_result,

@@ -176,7 +176,7 @@ def _bucket_stats(conn, dimension: str, bucket: str) -> Dict[str, Any]:
     weighted_wins = 0.0
     raw_wins = 0
     for ctx, out in selected:
-        won = _b(out.get("won") or out.get("direction_correct"))
+        won = _b(out.get("won", out.get("direction_correct")))
         w = _independence_weight(ctx)
         weighted_n += w
         weighted_wins += w * (1.0 if won else 0.0)

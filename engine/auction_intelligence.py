@@ -651,8 +651,9 @@ def build_acceptance_rejection(
         else:
             return "REJECTED", 10
 
-    above_vah_status, above_vah_conf  = _grade(bars_above_vah)
-    below_val_status, below_val_conf  = _grade(bars_below_val)
+    # Beyond the level now but with no closed bar there yet is a probe, not a rejection.
+    above_vah_status, above_vah_conf  = _grade(max(bars_above_vah, int(price > vah)))
+    below_val_status, below_val_conf  = _grade(max(bars_below_val, int(0 < price < val)))
     above_poc_status, above_poc_conf  = _grade(bars_above_poc)
     below_poc_status, below_poc_conf  = _grade(bars_below_poc)
 
@@ -873,7 +874,7 @@ def build_auction_intelligence(
     *,
     current_profile: Dict[str, Any],
     prior_profile:   Optional[Dict[str, Any]],
-    earlier_poc:     Optional[float],
+    earlier_poc:     Optional[float] = None,
     current_price:   float,
     latest_profile:  Optional[Dict[str, Any]] = None,
     flow_bias:       str = "MIXED",

@@ -53,9 +53,10 @@ def _row(directive, side, base_mark, *, poc="", hold_level=None, invalidation=No
     }
 
 
-def _fwd(base_mark, path, side_ts_base=600, step=5):
-    """Build forward rows from a list of absolute marks, spaced `step` seconds."""
+def _fwd(base_mark, path, side_ts_base=600, step=None):
+    """Build forward rows from a list of absolute marks, spread over the whole window."""
     out = []
+    step = step or 295 / len(path)
     for i, m in enumerate(path, start=1):
         out.append({"id": 1000 + i, "ts": _iso(side_ts_base - i * step),
                     "price": None, "payload": _payload(m)})
@@ -169,6 +170,11 @@ def test_monitoring_is_non_actionable():
     assert card["correct"] is None
 
 
+def test_ten_seconds_of_data_is_not_a_five_minute_grade():
+    row = _row("ENTER_CALL", "CALL", 7484.0, hold_level=7482.0)
+    assert EV.score_directive(row, _fwd(7484.0, [7485, 7488], step=5)) is None
+
+
 def test_insufficient_forward_samples():
     row = _row("HOLD_CALL", "CALL", 7484.0, hold_level=7482.0)
     assert EV.score_directive(row, _fwd(7484.0, [7485])) is None  # only 1 sample
@@ -232,11 +238,37 @@ def test_backfill_scores_and_is_idempotent():
     first = r1["scored"]
     r2 = EV.backfill_outcomes("SPX")  # nothing new to score
     assert r2["scored"] == 0
-    # outcomes table has exactly `first` rows
+    # every row is closed: `first` graded, the ones without a full window as NO_DATA
     conn = _connect()
-    n = conn.execute("SELECT COUNT(*) FROM director_outcomes WHERE symbol='SPX'").fetchone()[0]
+    kinds = [r[0] for r in conn.execute("SELECT classification FROM director_outcomes WHERE symbol='SPX'")]
     conn.close()
-    assert n == first
+    assert len(kinds) == 14 and sum(k != "NO_DATA" for k in kinds) == first
+
+
+def test_unscorable_rows_do_not_block_later_ones():
+    init_store(); EV.init_evaluator()
+    conn = _connect()
+    conn.execute("DELETE FROM director_directives"); conn.execute("DELETE FROM director_outcomes")
+    for i in range(3):                                   # no prices followed these
+        _insert(conn, i + 1, _iso(9000 - i), "ENTER_CALL", "CALL", 7480.0)
+    for i in range(11):
+        _insert(conn, 10 + i, _iso(3600 - 30 * i), "ENTER_CALL", "CALL", 7480.0 + i)
+    conn.commit(); conn.close()
+    assert EV.backfill_outcomes("SPX", limit=3)["scored"] == 0
+    assert EV.backfill_outcomes("SPX", limit=3)["scored"] > 0
+
+
+def test_repeats_inside_one_window_count_once():
+    init_store(); EV.init_evaluator()
+    conn = _connect()
+    conn.execute("DELETE FROM director_directives"); conn.execute("DELETE FROM director_outcomes")
+    for i in range(121):                                 # one entry repeated every 5s for 10 minutes
+        _insert(conn, i + 1, _iso(3600 - 5 * i), "ENTER_CALL", "CALL", 7480.0 + 0.06 * i)
+    conn.commit(); conn.close()
+    EV.backfill_outcomes("SPX")
+    card = EV.scorecard("SPX")
+    assert card["by_family"]["ENTER"]["n"] == 2 and card["excluded"]["overlapping"] > 50
+    assert card["by_family"]["ENTER"]["avg_pnl_pts"] == 2.2      # +3 target less 0.8 of costs
 
 
 def test_exit_flagged_premature_in_session():
