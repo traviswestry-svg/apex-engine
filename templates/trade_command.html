@@ -267,6 +267,7 @@
       <h2 style="margin-top:12px">Order Safety</h2>
       <div id="orderSafety"><div class="kv"><span>Loading…</span><span class="v"></span></div></div>
       <div id="orderSafetyNote" class="note" role="status"></div>
+      <div id="paperResults" hidden><h2 style="margin-top:12px">Paper Results</h2><div></div></div>
     </div>
   </div>
 
@@ -329,7 +330,7 @@ const ff = v => (v==null||v==='')?'—':(typeof v==='number'?(Math.abs(v)<1?v.to
 
 async function loadStatus(){
   const j = await api('/api/broker/etrade/status'); const d=j.data||{};
-  $('modeBadge').textContent=(d.env||'sandbox').toUpperCase();
+  if(!window.apexPaper) $('modeBadge').textContent=(d.env||'sandbox').toUpperCase();
   $('statusBox').innerHTML =
     kv('Broker',d.broker||'etrade')+kv('Environment',d.env||'—')+
     kv('Configured',d.configured?'YES':'NO',d.configured?'ok':'bad')+

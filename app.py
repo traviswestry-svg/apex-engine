@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import os
 import time
@@ -28,6 +29,7 @@ from engine.storage_retention import audit as apex_storage_retention_audit
 from engine.institutional_intelligence_mesh import build_intelligence_mesh
 from engine.canonical_persistence import connect as canonical_sqlite_connect
 from engine import tv_webhook_guard as _tv_guard
+from engine.gamma_freshness import GammaFreshness
 from engine.execution import safety_state as _safety_state
 from engine.log_redaction import redact as _redact
 from engine.scanner_settlement_phase_memory_attribution import (
@@ -2574,9 +2576,9 @@ def get_intraday_bars(ticker: str, multiplier: int = 5, limit_days: int = 3) -> 
     return data.get("results", []) if data else []
 
 
-# Last-bar age allowed during RTH. Index bars are real time; the equity limit
-# leaves room for a 15-minute delayed stock plan.
-INDEX_MAX_BAR_AGE_SECONDS = 600
+# Seconds since the last bar closed, during RTH. Index bars are real time; the
+# equity limit leaves room for a 15-minute delayed stock plan.
+INDEX_MAX_BAR_AGE_SECONDS = 120
 EQUITY_MAX_BAR_AGE_SECONDS = 1500
 
 
@@ -2950,6 +2952,9 @@ def quantdata_order_flow_layer(ticker: str) -> Dict[str, Any]:
 
 
 
+_GEX_FRESHNESS = GammaFreshness()
+
+
 def quantdata_gex_layer(ticker: str) -> Dict[str, Any]:
     """APEX 6.0.1 QuantData gamma layer with raw → normalized → engine diagnostics."""
     empty = {
@@ -2980,6 +2985,15 @@ def quantdata_gex_layer(ticker: str) -> Dict[str, Any]:
 
     if build_gamma_from_quantdata_response is not None:
         gamma = build_gamma_from_quantdata_response(data, qd_ticker)
+        if qd_ticker == "SPX":
+            live = _SPX_QUOTE.get(minute_bars=False) if "_SPX_QUOTE" in globals() else {}
+            freshness = _GEX_FRESHNESS.check(data, gamma.get("stock_price"), live,
+                                             market_open=session_status() == "MARKET_OPEN")
+            if freshness["stale_reason"]:
+                print(f"STALE GEX {qd_ticker}: {freshness['stale_reason']}", flush=True)
+                return {**empty, **freshness, "gex_status": "NEUTRAL - STALE GEX",
+                        "quality_flags": ["STALE_GEX"], "gex_notes": [freshness["stale_reason"]]}
+            gamma.update(freshness)
         if observe_gamma_transition is not None and not has_request_context():
             try:
                 gamma["gamma_transition"] = observe_gamma_transition(gamma, ticker=qd_ticker, source="QUANTDATA_EXPOSURE_BY_STRIKE")
@@ -3072,14 +3086,12 @@ def flow_decision_gate(bias: str, net_premium: float, flow_score: float, order_f
 
 
 def normalize_signal_ticker(ticker: str) -> str:
-    t = (ticker or "").upper()
-    if "SPX" in t:
-        return "SPX"
-    if "SPY" in t:
-        return "SPY"
-    if "QQQ" in t:
-        return "QQQ"
-    return t.split(":")[-1]
+    """Exact symbols only: SPXS and SPXU fall when SPX rises, so they are not SPX."""
+    t = str(ticker or "").strip().upper().split(":")[-1].lstrip("$^")
+    return "SPX" if t == "SPXW" else t
+
+
+SIGNAL_TICKERS = frozenset({"SPX", "SPY", "QQQ", normalize_signal_ticker(ASSISTANT_TICKER)})
 
 
 def signal_is_fresh(sig: Optional[Dict[str, Any]]) -> bool:
@@ -3127,7 +3139,7 @@ def assistant_price_from_signal_or_flow(flow_item: Dict[str, Any], signal: Optio
 def round_to_strike(price: float, side: str, ticker: str) -> Optional[float]:
     if price <= 0:
         return None
-    step = ASSISTANT_STRIKE_STEP_SPX if "SPX" in ticker.upper() else ASSISTANT_STRIKE_STEP_ETF
+    step = ASSISTANT_STRIKE_STEP_SPX if normalize_signal_ticker(ticker) == "SPX" else ASSISTANT_STRIKE_STEP_ETF
     if side == "CALL":
         return float(((int(price // step) + 1) * step))
     if side == "PUT":
@@ -3378,6 +3390,7 @@ def quantdata_flow_snapshot(ticker: str) -> Dict[str, Any]:
         "large_trade_premium": order.get("large_trade_premium"),
         "gex_score": gex.get("gex_score"),
         "gex_status": gex.get("gex_status"),
+        "gex_unchanged_seconds": gex.get("gex_unchanged_seconds"),
         "call_wall": gex.get("call_wall"),
         "put_wall": gex.get("put_wall"),
         "high_gamma_strike": gex.get("high_gamma_strike"),
@@ -7139,6 +7152,8 @@ def tv_signal():
     ticker = normalize_signal_ticker(str(payload.get("ticker", ASSISTANT_TICKER)))
     now = dt.datetime.now(dt.timezone.utc)
     item = _tv_guard.classify(payload, now=now, max_bar_age_seconds=TV_MAX_BAR_AGE_SECONDS)
+    if item.kind != _tv_guard.REJECT and ticker not in SIGNAL_TICKERS:
+        item = dataclasses.replace(item, kind=_tv_guard.REJECT, reason="unsupported_ticker", http_status=422)
     summary = {"action": item.action, "side": item.side, "bar_age_seconds": item.bar_age_seconds,
                "warnings": item.warnings}
     if item.kind == _tv_guard.REJECT:
@@ -9884,7 +9899,7 @@ def _td10_refresh_order() -> None:
     if not client_order_id:
         return
     try:
-        row = _safety_state.store().order(client_order_id)
+        row = _safety_state.ledger().order(client_order_id)
     except Exception as exc:
         print(f"Phase 10 order state unavailable: {type(exc).__name__}: {exc}", flush=True)
         return
@@ -9911,6 +9926,16 @@ def api_position_execution_control():
     return jsonify({"ok": True, "control": td10_build_control_status(readiness, decision, session), "audit": audit})
 
 
+def _td10_paper_mismatch(mode: str) -> str:
+    """A closing order must go to the broker that holds the position."""
+    paper = _safety_state.paper_trading_enabled()
+    if mode == "PAPER" and not paper:
+        return "APEX_TD10_MODE is PAPER, but paper trading is off. Set APEX_PAPER_TRADING=true."
+    if mode != "PAPER" and paper:
+        return "Paper trading is on, so APEX_TD10_MODE must be PAPER."
+    return ""
+
+
 @app.route("/api/position/execution-control/prepare", methods=["POST"])
 def api_position_execution_control_prepare():
     """Prepare a closing order for exact user confirmation. Nothing is sent yet.
@@ -9935,26 +9960,25 @@ def api_position_execution_control_prepare():
     mode = td10_execution_mode()
     adapter = TD10ETradeAdapter()
     status = adapter.status().to_dict()
-    if mode == "PAPER":
-        preview_data = {"preview_id": f"PAPER-{readiness.get('preview_id')}", "paper": True, "estimated_order": intent.to_dict()}
-        broker_quantity_before = int((readiness.get("order_intent") or {}).get("held_quantity") or 0)
-    else:
-        if mode == "DISABLED":
-            return jsonify({"ok": False, "error": "APEX_TD10_MODE is DISABLED"}), 409
-        if not status.get("data", {}).get("configured"):
-            return jsonify({"ok": False, "error": "E*TRADE adapter is not configured", "broker_status": status}), 409
-        if mode == "LIVE_CONFIRMATION" and adapter.mode != "production":
-            return jsonify({"ok": False, "error": "LIVE_CONFIRMATION requires ETRADE_ENV=production"}), 409
-        from engine.execution.osi import canonical as _canonical_osi
-        from engine.execution.trade_routes import live_contract
-        if not _canonical_osi(intent.osi_key):
-            return jsonify({"ok": False, "error": "Set the full option symbol on this position (for example "
-                                                  "SPXW--260706C07485000) before sending an order."}), 400
-        quote = live_contract(intent.osi_key) or {}
-        preview_data = {"preview_id": f"PENDING-{readiness.get('preview_id')}", "estimated_order": intent.to_dict(),
-                        "live_bid": quote.get("bid"), "live_ask": quote.get("ask"),
-                        "note": "On confirmation APEX releases the resting stop and sells at the live bid."}
-        broker_quantity_before = None  # read from E*TRADE when the order is sent
+    if mode == "DISABLED":
+        return jsonify({"ok": False, "error": "APEX_TD10_MODE is DISABLED"}), 409
+    mismatch = _td10_paper_mismatch(mode)
+    if mismatch:
+        return jsonify({"ok": False, "error": mismatch}), 409
+    if mode != "PAPER" and not status.get("data", {}).get("configured"):
+        return jsonify({"ok": False, "error": "E*TRADE adapter is not configured", "broker_status": status}), 409
+    if mode == "LIVE_CONFIRMATION" and adapter.mode != "production":
+        return jsonify({"ok": False, "error": "LIVE_CONFIRMATION requires ETRADE_ENV=production"}), 409
+    from engine.execution.osi import canonical as _canonical_osi
+    from engine.execution.trade_routes import live_contract
+    if not _canonical_osi(intent.osi_key):
+        return jsonify({"ok": False, "error": "Set the full option symbol on this position (for example "
+                                              "SPXW--260706C07485000) before sending an order."}), 400
+    quote = live_contract(intent.osi_key) or {}
+    preview_data = {"preview_id": f"PENDING-{readiness.get('preview_id')}", "paper": mode == "PAPER", "estimated_order": intent.to_dict(),
+                    "live_bid": quote.get("bid"), "live_ask": quote.get("ask"),
+                    "note": "On confirmation APEX releases the resting stop and sells at the live bid."}
+    broker_quantity_before = None  # read from E*TRADE when the order is sent
     record = td10_create_order_record(readiness, preview_data, mode)
     record["broker_quantity_before"] = broker_quantity_before
     record["broker_status"] = status
@@ -9985,24 +10009,23 @@ def api_position_execution_control_confirm():
     intent = td10_order_intent(readiness)
     record["state"] = "SUBMITTING"
     record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-    if mode == "PAPER":
-        submission = {"ok": True, "mode": "paper", "data": {"order_id": f"PAPER-{record['control_id']}", "status": "FILLED", "filled_quantity": intent.quantity, "fill_price": intent.limit_price}}
-        record["state"] = "FILLED"
-    else:
-        adapter = TD10ETradeAdapter()
-        if mode == "SANDBOX" and adapter.mode != "sandbox":
-            return jsonify({"ok": False, "error": "SANDBOX mode requires ETRADE_ENV=sandbox"}), 409
-        if mode == "LIVE_CONFIRMATION" and not (adapter.mode == "production" and os.getenv("APEX_TD10_ALLOW_LIVE", "false").lower() == "true"):
-            return jsonify({"ok": False, "error": "Live execution is not explicitly armed"}), 409
-        from engine.execution.order_manager import manager as _order_manager
-        orders = _order_manager()
-        if orders is None:
-            return jsonify({"ok": False, "error": "Order manager is not running; close this in Power E*TRADE."}), 503
-        result = orders.close(intent.osi_key, intent.quantity, fallback_limit=intent.limit_price)
-        submission = {"ok": result["ok"], "mode": adapter.mode, "data": result,
-                      "errors": [result["error"]] if result.get("error") else []}
-        record["broker_quantity_before"] = result.get("held")
-        record["state"] = "FILLED" if result.get("status") == "FLAT" else _TD10_STATES.get(result.get("status"), "REJECTED")
+    mismatch = _td10_paper_mismatch(mode)
+    if mismatch:
+        return jsonify({"ok": False, "error": mismatch}), 409
+    adapter = TD10ETradeAdapter()
+    if mode == "SANDBOX" and adapter.mode != "sandbox":
+        return jsonify({"ok": False, "error": "SANDBOX mode requires ETRADE_ENV=sandbox"}), 409
+    if mode == "LIVE_CONFIRMATION" and not (adapter.mode == "production" and os.getenv("APEX_TD10_ALLOW_LIVE", "false").lower() == "true"):
+        return jsonify({"ok": False, "error": "Live execution is not explicitly armed"}), 409
+    from engine.execution.order_manager import manager as _order_manager
+    orders = _order_manager()
+    if orders is None:
+        return jsonify({"ok": False, "error": "Order manager is not running; close this in Power E*TRADE."}), 503
+    result = orders.close(intent.osi_key, intent.quantity, fallback_limit=intent.limit_price)
+    submission = {"ok": result["ok"], "mode": "paper" if mode == "PAPER" else adapter.mode, "data": result,
+                  "errors": [result["error"]] if result.get("error") else []}
+    record["broker_quantity_before"] = result.get("held")
+    record["state"] = "FILLED" if result.get("status") == "FLAT" else _TD10_STATES.get(result.get("status"), "REJECTED")
     record["submission"] = submission
     record["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     event = {"timestamp": now_et().strftime("%Y-%m-%d %H:%M:%S ET"), "kind": "SUBMITTED" if submission.get("ok") else "REJECTED", "control_id": record.get("control_id"), "state": record.get("state"), "mode": mode}
@@ -10026,21 +10049,21 @@ def api_position_execution_control_reconcile():
         record = dict(session.get("active_order") or {})
     if not record:
         return jsonify({"ok": False, "error": "No Phase 10 order to reconcile"}), 409
-    if record.get("mode") == "PAPER":
-        reconciliation = {"status": "MATCHED", "matched": True, "paper": True, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
-    else:
-        from engine.execution.order_manager import manager as _order_manager
-        orders = _order_manager()
-        if orders is not None:
-            orders.sync()
-            _td10_refresh_order()
-            with ACTIVE_POSITION_LOCK:
-                record = dict((ACTIVE_POSITION.get("phase10_session") or {}).get("active_order") or record)
-        adapter = TD10ETradeAdapter()
-        result = adapter.get_positions(adapter.account_id_key)
-        if not result.ok:
-            return jsonify({"ok": False, "error": "Unable to read broker positions", "broker": result.to_dict()}), 502
-        reconciliation = td10_reconcile_position(record, (result.data or {}).get("positions") or [])
+    mismatch = _td10_paper_mismatch(str(record.get("mode") or ""))
+    if mismatch:
+        return jsonify({"ok": False, "error": mismatch}), 409
+    from engine.execution.order_manager import manager as _order_manager
+    orders = _order_manager()
+    if orders is not None:
+        orders.sync()
+        _td10_refresh_order()
+        with ACTIVE_POSITION_LOCK:
+            record = dict((ACTIVE_POSITION.get("phase10_session") or {}).get("active_order") or record)
+    adapter = orders._adapter() if orders is not None else TD10ETradeAdapter()
+    result = adapter.get_positions(adapter.account_id_key)
+    if not result.ok:
+        return jsonify({"ok": False, "error": "Unable to read broker positions", "broker": result.to_dict()}), 502
+    reconciliation = td10_reconcile_position(record, (result.data or {}).get("positions") or [])
     record["reconciliation"] = reconciliation
     # The state comes from E*TRADE's order list. A matching position count alone
     # proves nothing about this order.
@@ -14276,8 +14299,8 @@ try:
 
         def _atd_broker_positions():
             try:
-                from engine.brokers.etrade_adapter import ETradeAdapter
-                adapter = ETradeAdapter()
+                from engine.execution.trade_routes import _adapter as _broker_in_use
+                adapter = _broker_in_use()
                 if not getattr(adapter, "configured", False):
                     return []
                 r = adapter.get_positions(adapter.account_id_key)

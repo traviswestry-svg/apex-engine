@@ -209,10 +209,33 @@ class SafetyStore:
 
 
 _STORE = SafetyStore()
+_PAPER_STORES: Dict[str, SafetyStore] = {}
 
 
 def store() -> SafetyStore:
+    """Kill switch, monitored position and the real order ledger."""
     return _STORE
+
+
+def paper_trading_enabled() -> bool:
+    """Paper mode needs both real-order switches off, so the two can never mix."""
+    def on(name: str) -> bool:
+        return os.getenv(name, "false").strip().lower() == "true"
+    return on("APEX_PAPER_TRADING") and not on("ETRADE_ENABLE_TRADING") and not on("APEX_LIVE_ORDER_ROUTING_ENABLED")
+
+
+def paper_db_path() -> str:
+    return persistent_sqlite_path("APEX_PAPER_DB", "apex_paper_trading.db", migrate_legacy=False)
+
+
+def paper_ledger() -> SafetyStore:
+    path = paper_db_path()
+    return _PAPER_STORES.setdefault(path, SafetyStore(path))
+
+
+def ledger() -> SafetyStore:
+    """Orders of the broker in use. Paper orders never enter the real ledger."""
+    return paper_ledger() if paper_trading_enabled() else store()
 
 
 # ── kill switch ───────────────────────────────────────────────────────────

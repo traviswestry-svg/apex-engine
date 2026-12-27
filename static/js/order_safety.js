@@ -19,7 +19,7 @@
     const node = el("button", label, "mini-btn");
     node.addEventListener("click", async () => {
       node.disabled = true;
-      try { await action(); } catch (e) { note("Request failed: " + e.message + ". Check Power E*TRADE.", true); }
+      try { await action(); } catch (e) { note("Request failed: " + e.message + "." + (window.apexPaper ? "" : " Check Power E*TRADE."), true); }
       node.disabled = false;
       load();
     });
@@ -44,11 +44,12 @@
     return post("/api/trade/spx/close-position", { osi_key: osi, quantity: quantity, confirmed: true });
   }
 
-  function draw(data) {
+  function draw(data, paper) {
     box.replaceChildren();
     const kill = data.kill_switch || {};
     box.append(row("Kill switch", kill.active ? "ON · " + (kill.reason || "") : "off", kill.active ? "bad" : "ok"));
-    box.append(row("E*TRADE orders", data.trading_enabled ? "enabled" : "disabled", data.trading_enabled ? "warn" : ""));
+    if (paper) box.append(row("Mode", "PAPER · no real orders", "ok"));
+    else box.append(row("E*TRADE orders", data.trading_enabled ? "enabled" : "disabled", data.trading_enabled ? "warn" : ""));
     box.append(row("New entries", data.entry_routing_enabled ? "enabled" : "disabled", data.entry_routing_enabled ? "warn" : ""));
     if (data.flatten && data.flatten.active) box.append(row("Flatten", "in progress", "warn"));
 
@@ -87,7 +88,7 @@
 
     orders.filter((o) => o.status === "UNKNOWN" || o.status === "SENDING").forEach((o) => {
       box.append(row("Unconfirmed " + o.kind.toLowerCase(), o.note || "checking E*TRADE", "warn"));
-      box.append(button("Settle", () => {
+      if (!paper) box.append(button("Settle", () => {
         const id = window.prompt("Order id shown by E*TRADE. Leave empty if E*TRADE shows no such order.");
         if (id === null) return null;
         return post("/api/trade/spx/settle-order", {
@@ -103,7 +104,8 @@
       return post("/api/execution-certification/kill-switch", { active: !kill.active, reason: "MANUAL" });
     }));
     controls.append(" ", button("FLATTEN", () => {
-      if (!window.confirm("Cancel all SPX/SPXW orders expiring today and close every such position, " +
+      if (!window.confirm(paper ? "Cancel all paper orders and close every paper position?"
+        : "Cancel all SPX/SPXW orders expiring today and close every such position, " +
         "including ones you opened outside APEX?")) return null;
       note("Flattening. This can take up to 30 seconds.");
       return post("/api/trade/spx/flatten", { confirmed: true });
@@ -111,10 +113,39 @@
     box.append(controls);
   }
 
+  const money = (v) => v == null ? "—" : (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
+
+  async function loadPaper(paper) {
+    const panel = document.getElementById("paperResults");
+    if (!panel) return;
+    try {
+      const data = (await (await fetch("/api/trade/spx/paper-results")).json()).data || {};
+      const s = data.summary || {};
+      panel.hidden = !paper && !s.closed;
+      const body = panel.querySelector("div");
+      body.replaceChildren(
+        row("Sessions / trades", (s.sessions || 0) + " / " + (s.closed || 0)),
+        row("Result after fees", money(s.total_pnl || 0), s.total_pnl > 0 ? "ok" : s.total_pnl < 0 ? "bad" : ""),
+        row("Win rate", s.win_rate_pct == null ? "—" : s.win_rate_pct + "%"),
+        row("Win rate needed", s.breakeven_win_rate_pct == null ? "—" : s.breakeven_win_rate_pct + "%"),
+        row("Average win / loss", money(s.average_win) + " / " + money(s.average_loss == null ? null : -s.average_loss)),
+        row("Entries not filled", String(s.entries_not_filled || 0)));
+      if (s.unresolved) body.append(row("Ended without an exit", String(s.unresolved), "bad"));
+      (data.trades || []).slice(0, 8).forEach((t) => body.append(row(
+        t.day.slice(5) + " · " + t.quantity + " x " + t.contract.replace(/ \d{4}-\d\d-\d\d/g, ""),
+        t.pnl == null ? t.status.toLowerCase() : money(t.pnl), t.pnl > 0 ? "ok" : t.pnl < 0 ? "bad" : "")));
+    } catch (e) { panel.hidden = !paper; }
+  }
+
   async function load() {
     try {
       const reply = await (await fetch("/api/trade/spx/order-safety")).json();
-      draw(reply.data || {});
+      const paper = reply.mode === "paper";
+      window.apexPaper = paper;
+      const badge = document.getElementById("modeBadge");
+      if (paper && badge) badge.textContent = "PAPER";
+      draw(reply.data || {}, paper);
+      loadPaper(paper);
     } catch (e) {
       box.replaceChildren(row("Order safety", "unavailable", "bad"));
     }

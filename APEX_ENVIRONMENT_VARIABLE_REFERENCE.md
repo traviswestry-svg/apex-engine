@@ -195,6 +195,10 @@ This reference is generated from the authoritative registry in `engine/configura
 | `TRADE_MAX_CONTRACTS` | RISK | OPTIONAL | 3 | number | — | No | Most contracts in one trade. | `3` |
 | `TRADE_FLAT_BY_ET` | RISK | OPTIONAL | 11:55 | string | — | No | Time (HH:MM ET) by which every APEX position is closed. | `11:55` |
 | `TRADE_MAX_HOLD_SEC` | RISK | OPTIONAL | 300 | number | — | No | Seconds after the first fill when APEX closes a position. | `300` |
+| `TRADE_ENTRY_TTL_SEC` | RISK | OPTIONAL | 120 | number | — | No | Seconds an unfilled entry may wait before APEX cancels it. | `120` |
+| `APEX_PAPER_TRADING` | EXECUTION | OPTIONAL | false | boolean | — | No | Practice orders filled from live quotes. Ignored while either real-order switch is on. | `false` |
+| `APEX_PAPER_COST_PER_CONTRACT` | EXECUTION | OPTIONAL | 1.20 | number | — | No | Dollars charged per contract per side on paper fills. | `1.20` |
+| `APEX_PAPER_DB` | DATABASE | OPTIONAL | /data/apex_paper_trading.db | string | — | No | SQLite file holding paper orders and results. | `/data/apex_paper_trading.db` |
 | `APEX_EXECUTION_SAFETY_DB` | DATABASE | OPTIONAL | /data/apex_execution_safety.db | string | — | No | SQLite file holding the kill switch, monitored position and order ledger. | `/data/apex_execution_safety.db` |
 | `TV_MAX_BAR_AGE_SECONDS` | RISK | OPTIONAL | 120 | number | — | No | Seconds after bar close during which a Pine entry alert is accepted. | `120` |
 | `FLOW_MAX_AGE_SECONDS` | RISK | OPTIONAL | 180 | number | — | No | Maximum options-flow age in seconds that may approve a side during RTH. | `180` |

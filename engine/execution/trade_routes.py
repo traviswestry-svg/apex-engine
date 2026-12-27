@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Optional
 from flask import request, render_template, jsonify
 
 from engine.brokers.etrade_adapter import ETradeAdapter
+from engine.brokers.paper_adapter import PaperAdapter, results as paper_results
 from engine.options.options_data_bus import OptionsDataBus
 from engine.execution.broker_interface import OrderIntent, envelope
 from engine.execution.complex_options import ComplexLeg, ComplexOrderIntent, build_ticket, validate_ticket
@@ -53,14 +54,25 @@ def _server_spx_session() -> str:
 
 # Module state (single trader, single active plan in V1).
 _ADAPTER: Optional[ETradeAdapter] = None
+_PAPER: Optional[PaperAdapter] = None
 _BUS: Optional[OptionsDataBus] = None
 
 
-def _adapter() -> ETradeAdapter:
+def _etrade() -> ETradeAdapter:
     global _ADAPTER
     if _ADAPTER is None:
         _ADAPTER = ETradeAdapter()
     return _ADAPTER
+
+
+def _adapter() -> Any:
+    """The broker that holds orders and positions: E*TRADE, or the paper broker."""
+    global _PAPER
+    if not safety_state.paper_trading_enabled():
+        return _etrade()
+    if _PAPER is None:
+        _PAPER = PaperAdapter(live_contract, max_quote_age=lambda: guard.RiskLimits.from_env().max_quote_age_seconds)
+    return _PAPER
 
 
 def _bus() -> OptionsDataBus:
@@ -103,11 +115,15 @@ def _entry_request(body: Dict[str, Any]) -> tuple:
 
 
 def _last_entry_epoch() -> Optional[float]:
-    return safety_state.store().last_entry_epoch()
+    return safety_state.ledger().last_entry_epoch()
 
 
 def _entries_enabled() -> bool:
-    return os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() == "true"
+    return (os.getenv("APEX_LIVE_ORDER_ROUTING_ENABLED", "false").lower() == "true"
+            or safety_state.paper_trading_enabled())
+
+
+_ENTRIES_OFF = "New entries are off. Set APEX_PAPER_TRADING=true to practice; real order routing stays disabled."
 
 
 def _need_confirmation(body: Dict[str, Any]) -> bool:
@@ -153,7 +169,7 @@ def register_trade_routes(
         bus.register("polygon", polygon_chain_fetcher)
     # E*TRADE market API is always the final fallback.
     bus.register("etrade", lambda sym, exp, side: (
-        (_adapter().get_option_chain(sym, exp, side).data or {}).get("contracts")))
+        (_etrade().get_option_chain(sym, exp, side).data or {}).get("contracts")))
 
     def _spot() -> Optional[float]:
         try:
@@ -339,7 +355,7 @@ def register_trade_routes(
     # ── broker status / accounts ─────────────────────────────────────────
     @app.route("/api/broker/etrade/status")
     def _etrade_status():
-        r = _adapter().status()
+        r = _etrade().status()
         return jsonify(envelope(r.ok, r.data, mode=r.mode, warnings=r.warnings, errors=r.errors))
 
     @app.route("/api/broker/etrade/diagnostics")
@@ -352,13 +368,13 @@ def register_trade_routes(
             result = _bus().get_chain(symbol, expiration, option_side)
             result["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
             return result
-        data = build_diagnostics(adapter=_adapter(), chain_fetcher=fetch,
+        data = build_diagnostics(adapter=_etrade(), chain_fetcher=fetch,
                                  expiration=exp, side=side)
-        return jsonify(envelope(True, data, mode=_adapter().mode))
+        return jsonify(envelope(True, data, mode=_etrade().mode))
 
     @app.route("/api/broker/etrade/accounts")
     def _etrade_accounts():
-        r = _adapter().list_accounts()
+        r = _etrade().list_accounts()
         audit("ACCOUNTS_LISTED", {"ok": r.ok})
         return jsonify(envelope(r.ok, r.data, mode=r.mode, warnings=r.warnings, errors=r.errors))
 
@@ -374,7 +390,7 @@ def register_trade_routes(
             except Exception as e:
                 # fall through to E*TRADE
                 pass
-        r = _adapter().get_option_expirations("SPX")
+        r = _etrade().get_option_expirations("SPX")
         data = dict(r.data or {})
         data.setdefault("source", "etrade")
         return jsonify(envelope(r.ok, data, mode=r.mode, warnings=r.warnings, errors=r.errors))
@@ -573,7 +589,7 @@ def register_trade_routes(
     @app.route("/api/trade/spx/place-entry", methods=["POST"])
     def _place_entry():
         if not _entries_enabled():
-            return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
+            return jsonify(envelope(False, errors=[_ENTRIES_OFF])), 403
         body = request.get_json(silent=True) or {}
         if _need_confirmation(body):
             return jsonify(envelope(False, errors=["Confirmation required (confirmed=true)."]))
@@ -593,7 +609,7 @@ def register_trade_routes(
         )
         if (r.data or {}).get("risk"):
             audit("RISK_REJECTION", {"stage": "place_entry", "risk": (r.data or {}).get("risk")})
-        audit("ORDER_PLACED", {"ok": r.ok, "outcome": r.outcome, "preview_id": preview_id})
+        audit("ORDER_PLACED", {"ok": r.ok, "mode": r.mode, "outcome": r.outcome, "preview_id": preview_id})
         audit("BROKER_RESPONSE", {"ok": r.ok, "data": r.data})
         if r.ok or r.outcome == "UNKNOWN":
             # A marketable limit usually fills at once; get its stop in now.
@@ -702,7 +718,7 @@ def register_trade_routes(
     @app.route("/api/trade/spx/place-strategy", methods=["POST"])
     def _place_strategy():
         if not _entries_enabled():
-            return jsonify(envelope(False, errors=["Live E*TRADE order routing disabled; paper gateway is separate."])), 403
+            return jsonify(envelope(False, errors=[_ENTRIES_OFF])), 403
         body = request.get_json(silent=True) or {}
         if body.get("confirmed") is not True:
             return jsonify(envelope(False, errors=["Explicit human confirmation is required."]))
@@ -823,6 +839,14 @@ def register_trade_routes(
         if request.args.get("check") == "1":
             data["entry_blockers"] = orders.entry_blockers(_adapter())
         return jsonify(envelope(True, data, mode=_adapter().mode))
+
+    @app.route("/api/trade/spx/paper-results")
+    def _paper_results_view():
+        """Every paper trade after spread and fees."""
+        if not os.path.exists(safety_state.paper_db_path()):
+            return jsonify(envelope(True, {"trades": [], "summary": {"sessions": 0, "closed": 0}}, mode="paper"))
+        data = paper_results(safety_state.paper_ledger(), PaperAdapter(live_contract).orders())
+        return jsonify(envelope(True, data, mode="paper"))
 
     @app.route("/api/trade/spx/settle-order", methods=["POST"])
     def _settle_order():

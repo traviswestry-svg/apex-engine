@@ -90,6 +90,10 @@ class ManagementPreviewRecord:
     consumed: bool = False
 
 
+def _real_money(adapter: Any) -> bool:
+    return bool(getattr(adapter, "trading_enabled", False)) and getattr(adapter, "simulated", False) is not True
+
+
 def _single_identity(intent: Any) -> tuple:
     """What the user approved in the preview, independent of key spelling."""
     raw = str(getattr(intent, "osi_key", ""))
@@ -238,7 +242,7 @@ class CanonicalExecutionBoundary:
         decision = guard.validate_complex_entry(
             intent=intent, economics=economics, session_state=session_state,
             last_order_epoch=last_order_epoch, now_epoch=now_epoch,
-            live_trading_enabled=bool(getattr(adapter, "trading_enabled", False)),
+            live_trading_enabled=_real_money(adapter),
         )
         if not decision.allow:
             return BrokerResult(ok=False, mode=_mode(adapter), data={"risk": decision.to_dict()},
@@ -441,7 +445,7 @@ class CanonicalExecutionBoundary:
             session_state=session_state,
             last_order_epoch=last_order_epoch,
             now_epoch=now_epoch,
-            live_trading_enabled=bool(getattr(adapter, "trading_enabled", False)),
+            live_trading_enabled=_real_money(adapter),
         )
         if not decision.allow:
             return BrokerResult(ok=False, mode=getattr(adapter, "mode", "sandbox"),
