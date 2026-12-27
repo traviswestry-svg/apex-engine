@@ -104,7 +104,7 @@ def test_scanner_hlce_provider_no_longer_uses_raw_last_result_lambda():
     assert "service.start(_hlce_snapshot_provider)" in scanner
     assert 'start(lambda: dict(apex_app.STATE.get("last_result") or {}))' not in scanner
     assert "latest_canonical_context" in scanner
-    assert "ticker.any_of=I:SPX" in scanner
+    assert "_SPX_QUOTE.get()" in scanner       # snapshot first, 1-minute bars second, both with their age
 
 
 def test_6572_render_supervises_scanner_process():
@@ -119,7 +119,8 @@ def test_6572_render_supervises_scanner_process():
 def test_6572_scanner_has_live_bar_fallback_and_self_heal():
     from pathlib import Path
     src = Path("scanner_worker.py").read_text()
-    assert "get_intraday_bars" in src
+    assert "_SPX_QUOTE.get()" in src
+    assert "minute_bars=False" not in src
     assert "def _ensure_hlce_running" in src
     assert "service.collector_running()" in src
     assert "hlce_provider_ok" in src

@@ -131,41 +131,21 @@ def _safe_positive(value: Any) -> Optional[float]:
         return None
 
 
+# Recorded prices grade past decisions, so an old one must never be stored as "now".
+MAX_SPX_PRICE_AGE_SECONDS = 60.0
+
+
 def _live_spx_snapshot_price() -> Optional[float]:
-    """Return a current SPX value using two already-supported Polygon paths.
-
-    65.7.1 used only the generic v3 snapshot endpoint.  Some Polygon plans can
-    return an empty/partial index snapshot even while aggregate bars are live.
-    Fall back to APEX's proven I:SPX intraday aggregate path before declaring
-    the provider unavailable.  No synthetic/proxy price is fabricated.
-    """
-    data = apex_app.safe_get_json(
-        "https://api.polygon.io/v3/snapshot?ticker.any_of=I:SPX", timeout=10
-    )
-    for row in (data or {}).get("results") or []:
-        session = row.get("session") if isinstance(row.get("session"), Mapping) else {}
-        last_quote = row.get("last_quote") if isinstance(row.get("last_quote"), Mapping) else {}
-        value = (
-            session.get("close")
-            or session.get("value")
-            or row.get("value")
-            or last_quote.get("price")
-        )
-        price = _safe_positive(value)
-        if price is not None:
-            return price
-
-    # Proven fallback: the dashboard/chart stack already consumes this exact
-    # aggregate family for live SPX cash bars.  Keep the request bounded.
-    try:
-        bars = apex_app.get_intraday_bars(apex_app.ASSISTANT_TICKER, multiplier=1, limit_days=1)
-        if bars:
-            price = _safe_positive((bars[-1] or {}).get("c"))
-            if price is not None:
-                return price
-    except Exception as exc:
-        print(f"[HLCE] SPX aggregate fallback failed (non-fatal): {exc}", flush=True)
-    return None
+    """The SPX price, or None when Polygon's newest one is over a minute old."""
+    quote = apex_app._SPX_QUOTE.get() or {}
+    price, age = _safe_positive(quote.get("price")), quote.get("age_seconds")
+    if price is None or age is None:
+        _HLCE_RUNTIME["provider_error"] = "LIVE_SPX_UNAVAILABLE"
+        return None
+    if age > MAX_SPX_PRICE_AGE_SECONDS:
+        _HLCE_RUNTIME["provider_error"] = f"SPX_PRICE_STALE_{age:.0f}S"
+        return None
+    return price
 
 
 def _canonical_level_snapshot(spot: float) -> Dict[str, Any]:
@@ -220,7 +200,8 @@ def _hlce_snapshot_provider() -> Dict[str, Any]:
     """Provide HLCE a real scanner-process snapshot without web-memory coupling."""
     local = dict(apex_app.STATE.get("last_result") or {})
     try:
-        if hlce_extract_context(local).spot is not None:
+        composed_age = time.time() - float(local.get("composed_at_epoch") or 0.0)
+        if composed_age <= MAX_SPX_PRICE_AGE_SECONDS and hlce_extract_context(local).spot is not None:
             local["hlce_source"] = "scanner_local_canonical_snapshot"
             return local
     except Exception as _collector_state_err:
@@ -244,7 +225,7 @@ def _hlce_snapshot_provider() -> Dict[str, Any]:
 
     spot = _live_spx_snapshot_price()
     if spot is None:
-        _HLCE_RUNTIME.update({"provider_ok": False, "provider_error": "LIVE_SPX_UNAVAILABLE"})
+        _HLCE_RUNTIME["provider_ok"] = False
         return {}
     snapshot = _canonical_level_snapshot(spot)
     _HLCE_PROVIDER_CACHE.update({"at": now, "snapshot": dict(snapshot)})

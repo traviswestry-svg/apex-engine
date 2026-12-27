@@ -83,7 +83,8 @@ def test_position_is_closed_five_minutes_after_the_fill(desk):
     assert not [o for o in desk.broker.orders.values() if o["status"] == "OPEN"]
 
 
-def test_clock_starts_at_the_first_fill_not_at_the_order(desk):
+def test_clock_starts_at_the_first_fill_not_at_the_order(desk, monkeypatch):
+    monkeypatch.setenv("TRADE_ENTRY_TTL_SEC", "3600")        # this test is about the hold clock
     desk.enter()
     desk.ticks(40, seconds=6)                                # rests unfilled for 4 minutes
     desk.broker.execute(desk.broker.of(action="BUY_OPEN")[0]["id"])

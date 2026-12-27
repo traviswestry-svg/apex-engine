@@ -48,6 +48,8 @@ services:
         value: "900"
       - key: TRADE_MAX_HOLD_SEC
         value: "300"
+      - key: TRADE_ENTRY_TTL_SEC
+        value: "120"
       - key: TRADE_FLAT_BY_ET
         value: "11:55"
       - key: MIN_FINAL_SCORE

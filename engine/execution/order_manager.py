@@ -7,6 +7,7 @@ Rules this module enforces:
 * Filled contracts get a resting stop at E*TRADE. If the stop is refused, the
   position is sold at once. If the user cancels the stop at E*TRADE, they are
   alerted and a closing order is prepared for them to confirm.
+* An entry that has not filled within TRADE_ENTRY_TTL_SEC is cancelled.
 * No APEX position outlives its time limit (TRADE_MAX_HOLD_SEC, TRADE_FLAT_BY_ET).
 * Closing risk is never blocked by the kill switch, loss limit or trade count.
 * "Flat" is only reported when E*TRADE shows zero contracts.
@@ -27,7 +28,7 @@ from engine.execution import trade_risk_guard as guard
 from engine.execution.broker_interface import BrokerResult, OrderIntent
 from engine.execution.safety_state import (
     EASTERN, LIVE, NEVER_OPENED, UNRESOLVED, SafetyStore, kill_switch, new_client_order_id,
-    set_kill_switch, store as default_store, today_et,
+    set_kill_switch, ledger as default_store, paper_trading_enabled, store as real_store, today_et,
 )
 from engine.execution.trade_audit import audit
 
@@ -57,6 +58,15 @@ def _max_hold_seconds() -> float:
     except ValueError:
         value = 0.0
     return value if value > 0 else 300.0
+
+
+def _entry_ttl_seconds() -> float:
+    """How long an unfilled entry may wait. Unreadable or zero falls back to 2 minutes."""
+    try:
+        value = float(os.getenv("TRADE_ENTRY_TTL_SEC", "120"))
+    except ValueError:
+        value = 0.0
+    return value if 0 < value < float("inf") else 120.0
 
 
 def _flat_by_minutes() -> int:
@@ -167,11 +177,13 @@ class OrderManager:
         return default_store()
 
     # ── alerts ────────────────────────────────────────────────────────────
-    def _tell(self, key: str, text: str) -> None:
+    def _tell(self, key: str, text: str, *, real: bool = False) -> None:
         """Alert once per key. A failed send is repeated on the next pass."""
         try:
             if self.store.get("alert:" + key):
                 return
+            if not real and getattr(self._adapter(), "simulated", False) is True:
+                text = "PAPER " + text.replace("Power E*TRADE", "Trade Command").replace("E*TRADE", "the paper broker")
             audit("ORDER_ALERT", {"key": key, "text": text})
             print(f"ORDER ALERT: {text}", flush=True)
             if self._alert is None or self._alert(text) is not False:
@@ -641,12 +653,16 @@ class OrderManager:
             return {"ok": True}
 
     def _withdraw_stale_entries(self) -> None:
-        """An unfilled entry must not fill after the switch or the entry cutoff."""
+        """An unfilled entry must not fill long after its setup, the switch or the entry cutoff."""
         now = dt.datetime.fromtimestamp(self._clock(), EASTERN)
         cutoff = guard.RiskLimits.from_env().no_new_trades_after_et
         late = guard._now_et_minutes(now) >= guard._hhmm_to_min(cutoff) or not rth_open(now)
-        if late or kill_switch().get("active"):
-            for row in self.store.orders("kind IN ('ENTRY','STRATEGY') AND status='WORKING' AND cancel_requested=0"):
+        stop_all = late or kill_switch().get("active")
+        ttl = _entry_ttl_seconds()
+        # A cancel request that had no effect is repeated.
+        for row in self.store.orders("kind IN ('ENTRY','STRATEGY') AND status='WORKING' AND "
+                                     "(cancel_requested=0 OR updated_epoch<?)", (self._clock() - 15,)):
+            if stop_all or row["cancel_requested"] or self._clock() - row["created_epoch"] >= ttl:
                 self._request_cancel(row)
 
     # ── user actions ──────────────────────────────────────────────────────
@@ -860,7 +876,7 @@ class OrderManager:
             for trade in self._open_trades():
                 if {leg["osi"] for leg in trade["legs"]} <= scope:
                     self._forget(trade, "FLAT")
-            started = (self.store.get("kill_switch") or {}).get("changed_at")
+            started = kill_switch().get("changed_at")
             self._tell(f"flat:{started}", "APEX: flat. E*TRADE shows zero contracts. The kill switch is still on.")
             return {**state, "status": "FLAT", "flat": True}
         # Shorts first: selling the long side first would leave them uncovered.
@@ -941,6 +957,10 @@ def _work() -> None:
         busy = False
         try:
             current = manager()
+            if current is not None and paper_trading_enabled() and any(
+                    r["filled_qty"] for r in real_store().open_entries() + real_store().open_strategies()):
+                current._tell(f"real-open:{today_et()}", "APEX: a REAL position is still in the order ledger while "
+                              "paper trading is on, so APEX is not protecting it. Check Power E*TRADE.", real=True)
             if current is not None and getattr(current._adapter(), "trading_enabled", False):
                 busy = current.pending()
                 if busy or (time.time() - last_look >= 60 and current.watching()):

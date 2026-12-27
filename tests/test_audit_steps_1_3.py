@@ -342,7 +342,7 @@ def test_intraday_request_is_not_truncated(app_module, monkeypatch):
     assert seen["limit"] == 50000
 
 
-@pytest.mark.parametrize("ticker,age,kept", [("SPX", 300, True), ("SPX", 1200, False), ("SPY", 1200, True), ("SPY", 2400, False)])
+@pytest.mark.parametrize("ticker,age,kept", [("SPX", 90, True), ("SPX", 300, False), ("SPX", 1200, False), ("SPY", 1200, True), ("SPY", 2400, False)])
 def test_stale_bars_are_dropped_in_rth(app_module, monkeypatch, ticker, age, kept):
     clock = dt.datetime(2026, 12, 22, 11, 0, tzinfo=ET)
     bars = [{"t": (clock.timestamp() - 300 - age) * 1000, "c": 1}]

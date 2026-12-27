@@ -465,7 +465,7 @@
 
   async function submitComplexStrategy() {
     const t=state.complexTicket; if(!t||!state.complexPreviewId){log("successful preview required");return;}
-    if(!window.confirm("Submit this " + t.strategy_label + " to E*TRADE now?")) return;
+    if(!window.confirm("Submit this " + t.strategy_label + (window.apexPaper ? " as a paper trade?" : " to E*TRADE now?"))) return;
     const payload=Object.assign({},t,{confirmed:true,preview_id:state.complexPreviewId});
     try { const r=await fetch("/api/trade/spx/place-strategy",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}); const j=await r.json();
       log(j.ok?"complex strategy submitted":"submission blocked: "+(j.errors||[]).join("; ")); if(j.ok) $("complexSubmit").disabled=true;
@@ -478,7 +478,7 @@
     if (!state.armed) { log("arm a plan first"); return; }
     const m = $("tccModal");
     $("tccModalTitle").textContent = "Preview Entry Order — pre-flight";
-    $("tccModalConfirm").style.display = "none";     // placing is not wired in this build
+    $("tccModalConfirm").style.display = "none";     // shown only for paper orders, after a preview
     if (!state.contract || !state.contract.osi_key) {
       $("tccModalBody").innerHTML =
         `<div class="mnote neg">No live contract selected.</div>
@@ -498,21 +498,59 @@
        <div class="mnote">Running APEX pre-flight risk check…</div>`;
     m.style.display = "flex";
     try {
+      const ticket = {
+        contract: state.contract, quantity: state.qty,
+        entry_premium: L.ENTRY.prem, stop_premium: L.STOP.prem,
+        tp_prices: [L.TP1.prem, L.TP2.prem, L.TP3.prem],
+        session_state: "MARKET_OPEN",
+      };
       const r = await fetch("/api/trade/spx/preview-entry", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contract: state.contract, quantity: state.qty,
-          entry_premium: L.ENTRY.prem, stop_premium: L.STOP.prem,
-          tp_prices: [L.TP1.prem, L.TP2.prem, L.TP3.prem],
-          session_state: "MARKET_OPEN",
-        }),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(ticket),
       });
       const j = await r.json();
       renderPreview(j);
+      if (j.ok && j.mode === "paper" && j.data && j.data.preview_id) offerPaperOrder(ticket, j.data);
     } catch (e) {
       const n = $("tccModalBody").querySelector(".mnote");
       if (n) n.outerHTML = `<div class="mnote neg">preview failed: ${e}</div>`;
     }
+  }
+
+  function modalNote(text, cls) {
+    const line = document.createElement("div");
+    line.className = "mnote " + (cls || "");
+    line.textContent = text;
+    $("tccModalBody").append(line);
+  }
+
+  // Paper mode only: the server fills this from live quotes; nothing goes to E*TRADE.
+  function offerPaperOrder(ticket, preview) {
+    const quote = preview.contract || {}, button = $("tccModalConfirm"), limit = preview.intent.limit_price;
+    modalNote("Live quote: bid $" + fmt(quote.bid) + ", ask $" + fmt(quote.ask) + ".");
+    if (quote.ask != null && limit < quote.ask) {
+      modalNote("Your $" + fmt(limit) + " limit is below the ask, so this may not fill. APEX cancels an unfilled entry after about 2 minutes.", "warn");
+    }
+    button.textContent = "Place Paper Order";
+    button.style.display = "";
+    button.disabled = false;
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const r = await fetch("/api/trade/spx/place-entry", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({}, ticket, { preview_id: preview.preview_id, confirmed: true })),
+        });
+        const j = await r.json();
+        const text = j.ok ? "Paper order placed. Follow it under Order Safety."
+          : "Not placed: " + ((j.errors || []).join("; ") || "unknown reason");
+        modalNote(text, j.ok ? "pos" : "neg");
+        log(text);
+        button.style.display = "none";
+      } catch (e) {
+        modalNote("The answer was lost: " + e + ". Check Order Safety before placing it again.", "neg");
+        button.style.display = "none";
+      }
+    };
   }
 
   function renderPreview(j) {
