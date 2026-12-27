@@ -364,13 +364,13 @@ async function loadExpirations(){
 }
 function renderChain(rows,meta){
   const tb=$('chainTable').querySelector('tbody');
+  $('chainMeta').textContent=meta||'';
   if(!rows.length){ tb.innerHTML='<tr><td colspan="11" style="color:var(--muted)">No contracts.</td></tr>'; return; }
   tb.innerHTML=rows.map((c,i)=>`<tr class="pick ${c.apex_recommendation?'rec':''}" onclick='tccSelectContract(${JSON.stringify(c)})'>
     <td>${c.strike}</td><td>${ff(c.bid)}</td><td>${ff(c.ask)}</td><td>${ff(c.mid)}</td>
     <td>${ff(c.spread_pct)}</td><td>${c.volume??'—'}</td><td>${c.open_interest??'—'}</td>
     <td>${ff(c.delta)}</td><td>${ff(c.iv)}</td><td>${ff(c.liquidity_score)}</td>
     <td>${c.apex_recommendation||''}</td></tr>`).join('');
-  $('chainMeta').textContent=meta||'';
 }
 let chainSide='CALL';
 function setChainSide(s){
@@ -381,12 +381,12 @@ function setChainSide(s){
 async function loadChain(){
   const exp=$('expSelect').value; if(!exp){ tlog('pick an expiration'); return; }
   const j=await api('/api/trade/spx/chain?expiration='+exp+'&side='+chainSide);
-  const d=j.data||{}; const cv=d.coverage||{}; renderChain(d.contracts||[],chainSide+' · source: '+(d.source||'none')+' · quotes '+(cv.two_sided_quotes||0)+'/'+(cv.contracts||0)+' · greeks '+(cv.greeks||0)+'/'+(cv.contracts||0));
+  const d=j.data||{}; const cv=d.coverage||{}; const cq=(d.chain_quality||{}).gate_failures||[]; renderChain(d.contracts||[],chainSide+' · source: '+(d.source||'none')+' · quotes '+(cv.two_sided_quotes||0)+'/'+(cv.contracts||0)+' · greeks '+(cv.greeks||0)+'/'+(cv.contracts||0)+(cq.length?' · ⚠ '+cq.join(' '):''));
 }
 async function loadRecommended(){
   const exp=$('expSelect').value; if(!exp){ tlog('pick an expiration'); return; }
   const j=await api('/api/trade/spx/recommended-contracts?expiration='+exp+'&side='+chainSide);
-  renderChain((j.data&&j.data.recommended)||[],'APEX '+chainSide+' · spot '+((j.data||{}).spot||'—'));
+  renderChain((j.data&&j.data.recommended)||[],'APEX '+chainSide+' · spot '+((j.data||{}).spot||'—')+(((j.data||{}).reasons||[]).length?' · No recommendation: '+j.data.reasons.join(' '):''));
 }
 loadStatus();
 </script>
