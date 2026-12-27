@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS execution_orders(
 CREATE INDEX IF NOT EXISTS ix_execution_orders_status ON execution_orders(status, closed);
 """
 _COLUMNS = {"parent_id", "status", "order_id", "filled_qty", "avg_price", "clean_reads",
-            "cancel_requested", "protection", "closed", "note", "stop_plan"}
+            "cancel_requested", "protection", "closed", "note", "stop_plan", "filled_epoch", "legs"}
 
 KILL_OFF = {"active": False, "scope": "GLOBAL", "reason": "", "changed_at": None}
 
@@ -89,6 +89,9 @@ class SafetyStore:
             conn.execute("PRAGMA synchronous=FULL")
             if self._ready != path:
                 conn.executescript(_SCHEMA)
+                have = {r["name"] for r in conn.execute("PRAGMA table_info(execution_orders)")}
+                if "filled_epoch" not in have:  # files created before time exits existed
+                    conn.execute("ALTER TABLE execution_orders ADD COLUMN filled_epoch REAL")
                 self._ready = path
             conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -161,6 +164,8 @@ class SafetyStore:
             raise ValueError(f"unknown ledger columns {sorted(unknown)}")
         if "note" in fields:
             fields["note"] = str(fields["note"] or "")[:400]
+        if "legs" in fields:
+            fields["legs"] = json.dumps(fields["legs"])
         sets = ",".join(f"{k}=?" for k in fields)
         with self._tx() as conn:
             conn.execute(f"UPDATE execution_orders SET {sets},updated_epoch=? WHERE client_order_id=?",
@@ -185,6 +190,10 @@ class SafetyStore:
     def open_entries(self) -> List[Dict[str, Any]]:
         """Single-contract entries whose contracts APEX must still watch."""
         return self.orders("kind='ENTRY' AND closed=0 AND (filled_qty>0 OR status IN ('SENDING','UNKNOWN','WORKING'))")
+
+    def open_strategies(self) -> List[Dict[str, Any]]:
+        """Multi-leg entries that may still hold contracts."""
+        return self.orders("kind='STRATEGY' AND closed=0 AND (filled_qty>0 OR status IN ('SENDING','UNKNOWN','WORKING'))")
 
     def children(self, parent_id: str) -> List[Dict[str, Any]]:
         return self.orders("parent_id=?", (parent_id,))

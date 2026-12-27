@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from engine.execution.paper_order_preflight import inspect
 
 
-CAP = Decimal("1500")
+CAP = Decimal("1000")  # one trade may not cost more than the daily loss limit
 BASE_ENTRY_FEE = Decimal("0.65")
 ET = ZoneInfo("America/New_York")
 OSI = re.compile(r"SPXW(\d{6})([CP])(\d{8})")
@@ -49,9 +49,9 @@ def preview(candidate, *, clock=None, decision_reader=None):
     if price is not None and 0 < price <= CAP and fee is not None and BASE_ENTRY_FEE <= fee <= CAP:
         debit = price * 100 + fee
         if debit > CAP:
-            blockers.add("ENTRY_DEBIT_EXCEEDS_1500")
+            blockers.add("ENTRY_DEBIT_EXCEEDS_1000")
     elif fee is not None and fee > CAP:
-        blockers.add("ENTRY_DEBIT_EXCEEDS_1500")
+        blockers.add("ENTRY_DEBIT_EXCEEDS_1000")
 
     return {
         **result,

@@ -12,6 +12,8 @@ import os
 from typing import Any, Dict, Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
+from engine.canonical_market_calendar import rth_open
+
 VERSION = "69.10.48.2"
 SCHEMA_VERSION = "apex.quantdata_confirmation_risk_policy.v3"
 EASTERN = ZoneInfo("America/New_York")
@@ -203,7 +205,7 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     start_h, start_m = map(int, str(policy["entry_window_start_et"]).split(":"))
     end_h, end_m = map(int, str(policy["entry_window_end_et"]).split(":"))
     minute = now.hour * 60 + now.minute
-    in_window = start_h * 60 + start_m <= minute < end_h * 60 + end_m
+    in_window = start_h * 60 + start_m <= minute < end_h * 60 + end_m and rth_open(now)
     gates.append(_gate("time_of_day", in_window,
                        "SPX opens at 09:30 ET; APEX entries begin at 09:35 after a five-minute warm-up and end at 11:30 ET.",
                        {"observed_at_et": now.isoformat(), "spx_market_open_et": "09:30",
@@ -267,14 +269,19 @@ def evaluate(context: Mapping[str, Any], *, now: Optional[dt.datetime] = None,
     if risk_diag and (risk_diag.get("available") is not True or risk_age is None or
                       risk_age > policy["max_evidence_age_seconds"]):
         unavailable.append("RISK_SESSION_STALE")
-    risk_ok = (not unavailable and proposed <= policy["max_risk_per_trade"] and
+    if proposed is not None and proposed <= 0: unavailable.append("PROPOSED_RISK_NOT_POSITIVE")
+    if trades is not None and trades < 0: unavailable.append("TRADES_TODAY_INVALID")
+    # What is left of today's allowance; gains do not enlarge it.
+    budget = abs(policy["max_daily_loss"]) + min(0.0, daily_pnl or 0.0)
+    risk_ok = (not unavailable and proposed <= min(policy["max_risk_per_trade"], budget) and
                daily_pnl > -abs(policy["max_daily_loss"]) and
                trades < policy["max_trades_per_day"] and cooldown_ok)
     gates.append(market_gate("risk_policy", risk_ok,
-                       "Risk must remain within $2,000/trade, $1,000 daily loss, three trades/day, and 15-minute cooldown.",
+                       (f"Risk must be positive and within ${policy['max_risk_per_trade']:,.0f}/trade and what is left of the "
+                        f"${policy['max_daily_loss']:,.0f} daily loss, {policy['max_trades_per_day']} trades/day, and the cooldown."),
                        {"proposed_risk": proposed, "daily_realized_pnl": daily_pnl,
                         "trades_today": trades, "last_trade_at": risk.get("last_trade_at"),
-                        "cooldown_clear": cooldown_ok, "unavailable_reasons": unavailable}))
+                        "cooldown_clear": cooldown_ok, "remaining_daily_budget": budget, "unavailable_reasons": unavailable}))
 
     failed = [g["name"] for g in gates if g["status"] == "FAIL"]
     not_evaluated = [g["name"] for g in gates if g["status"] == "NOT_EVALUATED"]

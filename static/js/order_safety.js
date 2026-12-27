@@ -40,7 +40,7 @@
     return reply;
   }
   function closePosition(osi, label, quantity) {
-    if (!window.confirm("Sell to close " + quantity + " x " + label + " at the live bid now?")) return null;
+    if (!window.confirm("Close " + quantity + " x " + label + " at the live market price now?")) return null;
     return post("/api/trade/spx/close-position", { osi_key: osi, quantity: quantity, confirmed: true });
   }
 
@@ -61,13 +61,27 @@
     });
 
     const orders = data.orders || [];
+    const forced = data.forced || {};
+    const closeBy = (o) => o.close_by_epoch ? " · closes by " + new Date(o.close_by_epoch * 1000)
+      .toLocaleTimeString("en-US", { timeZone: "America/New_York" }) + " ET" : "";
+
+    orders.filter((o) => o.kind === "STRATEGY" && !o.closed && o.filled_qty > 0).forEach((spread) => {
+      const matched = spread.protection === "DEFINED_RISK";
+      const why = forced[spread.client_order_id];
+      box.append(row(spread.filled_qty + " x " + spread.label, why ? "CLOSING: " + why
+        : (matched ? "defined risk" : (spread.protection || "checking").replaceAll("_", " ")) + closeBy(spread),
+        matched && !why ? "ok" : "bad"));
+      box.append(button("Close spread", () => closePosition(spread.close_key, spread.label, spread.filled_qty)));
+    });
     orders.filter((o) => o.kind === "ENTRY" && !o.closed && o.filled_qty > 0).forEach((entry) => {
       const sold = orders.filter((o) => o.parent_id === entry.client_order_id).reduce((n, o) => n + o.filled_qty, 0);
       const held = entry.filled_qty - sold;
       if (held <= 0) return;
       const safe = entry.protection === "STOP_WORKING";
-      box.append(row(held + " x " + entry.label, safe ? "stop $" + entry.stop_plan : (entry.protection || "checking").replaceAll("_", " "),
-        safe ? "ok" : "bad"));
+      const why = forced[entry.client_order_id];
+      box.append(row(held + " x " + entry.label, why ? "CLOSING: " + why
+        : (safe ? "stop $" + entry.stop_plan : (entry.protection || "checking").replaceAll("_", " ")) + closeBy(entry),
+        safe && !why ? "ok" : "bad"));
       box.append(button("Close " + held, () => closePosition(entry.osi, entry.label, held)));
     });
 

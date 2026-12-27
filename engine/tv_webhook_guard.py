@@ -40,7 +40,10 @@ _SIDES = ("CALL", "PUT")
 
 # Used when a script sends no usable timeframe.
 UNKNOWN_BAR_SECONDS = 900
-FUTURE_TOLERANCE_SECONDS = 60
+FUTURE_TOLERANCE_SECONDS = 10
+# Longest chart bar an entry may come from. A daily bar "closes" at midnight, so
+# hours-old alerts from a daily chart used to pass as fresh.
+MAX_ENTRY_BAR_SECONDS = 900
 # Without a bar time, identical payloads inside this window are one alert.
 # TradingView re-sends a failed delivery within about 15 seconds.
 NO_BAR_TIME_DEDUPE_SECONDS = 60
@@ -108,11 +111,8 @@ def classify(payload: Mapping[str, Any], *, now: dt.datetime,
     side = raw_side if raw_side in _SIDES else ""
 
     if not action:
-        # Older scripts send only signal/side.
-        if not side:
-            return Classification(REJECT, reason="SIDE_MUST_BE_CALL_OR_PUT", http_status=422)
-        kind, action = ENTRY, f"ENTER_{side}"
-        warnings = ["ACTION_MISSING_TREATED_AS_ENTRY"]
+        # Guessing "entry" is how exits once became entries.
+        return Classification(REJECT, side=side, reason="ACTION_MISSING", http_status=422)
     elif action in _ENTRY_ACTIONS:
         implied = _ENTRY_ACTIONS[action]
         if raw_side and not side:
@@ -140,6 +140,9 @@ def classify(payload: Mapping[str, Any], *, now: dt.datetime,
             return result
         now_utc = now.astimezone(dt.timezone.utc)
         duration = timeframe_seconds(payload.get("timeframe"))
+        if kind == ENTRY and (duration is None or duration > MAX_ENTRY_BAR_SECONDS):
+            result.kind, result.reason, result.http_status = REJECT, "TIMEFRAME_NOT_SUPPORTED", 422
+            return result
         if duration is None:
             duration = UNKNOWN_BAR_SECONDS
             result.warnings.append("TIMEFRAME_UNKNOWN")
@@ -154,6 +157,9 @@ def classify(payload: Mapping[str, Any], *, now: dt.datetime,
         if kind == ENTRY and age > max_bar_age_seconds:
             result.kind, result.reason, result.http_status = REJECT, "STALE_BAR", 409
             return result
+    elif kind == ENTRY:
+        result.kind, result.reason, result.http_status = REJECT, "BAR_TIME_MISSING", 422
+        return result
     else:
         result.warnings.append("BAR_TIME_MISSING_FRESHNESS_UNVERIFIED")
 

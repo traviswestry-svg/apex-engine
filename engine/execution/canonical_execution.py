@@ -129,8 +129,22 @@ class CanonicalExecutionBoundary:
         self._change_previews: Dict[str, ChangePreviewRecord] = {}
         self._management_previews: Dict[str, ManagementPreviewRecord] = {}
 
+    @staticmethod
+    def _governed(rec: Any, current: Optional[Dict[str, Any]], side: Any, now_epoch: float) -> Any:
+        """The decision must allow this trade at preview and still allow it now."""
+        result = None
+        for snapshot in (getattr(rec, "governance", None), current):
+            if snapshot is None and result is not None:
+                continue
+            result = gov.evaluate_open_risk(snapshot, proposed_side=side, now_epoch=now_epoch,
+                                            max_age_seconds=_decision_max_age_seconds())
+            if not result.allow:
+                break
+        return result
+
     def _open_risk(self, *, adapter: Any, kind: str, intent: Any, legs: List[Dict[str, Any]],
-                   send: Callable[[], BrokerResult], stop_plan: Optional[float] = None) -> BrokerResult:
+                   send: Callable[[], BrokerResult], risk: Optional[float],
+                   stop_plan: Optional[float] = None) -> BrokerResult:
         """Last gate, ledger write and broker call for an opening order, as one step."""
         if self._safety is None:
             return send()
@@ -142,10 +156,12 @@ class CanonicalExecutionBoundary:
         safety = self._safety()
         if safety is None:
             return refuse(["Order safety is not running; refusing to open risk."])
+        if risk is None:
+            return refuse(["The most this order can lose is unknown; refusing to open risk."])
         sent = False
         try:
             with safety.store.exclusive():
-                blockers = safety.entry_blockers(adapter, [leg["osi"] for leg in legs])
+                blockers = safety.entry_blockers(adapter, risk=risk)
                 if blockers:
                     return refuse(blockers)
                 cid = intent.client_order_id
@@ -202,7 +218,8 @@ class CanonicalExecutionBoundary:
 
     def execute_complex(self, *, adapter: Any, preview_id: str, intent: Any,
                         economics: Dict[str, Any], session_state: str,
-                        last_order_epoch: Optional[float]) -> BrokerResult:
+                        last_order_epoch: Optional[float],
+                        governance: Optional[Dict[str, Any]] = None) -> BrokerResult:
         if not preview_id:
             return BrokerResult(ok=False, mode=_mode(adapter), errors=["Missing preview_id; strategy must be previewed before placement."])
         now_epoch = time.time()
@@ -231,13 +248,12 @@ class CanonicalExecutionBoundary:
         # Direction agreement is only enforced when the strategy expresses a
         # direction; delta-neutral structures still require an ACTIONABLE thesis.
         if _governance_enabled():
-            proposed_dir = (economics.get("direction") if isinstance(economics, dict) else None) \
+            # Direction comes from the legs. A direction sent with the request is used
+            # only when the legs cannot be read.
+            proposed_dir = guard.strategy_direction(rec.intent) \
+                or (economics.get("direction") if isinstance(economics, dict) else None) \
                 or getattr(intent, "direction", None)
-            g = gov.evaluate_open_risk(
-                getattr(rec, "governance", None),
-                proposed_side=proposed_dir,
-                now_epoch=now_epoch, max_age_seconds=_decision_max_age_seconds(),
-            )
+            g = self._governed(rec, governance, proposed_dir, now_epoch)
             if not g.allow:
                 self._complex_previews.pop(str(preview_id), None)
                 return _governance_rejection(adapter, g)
@@ -249,7 +265,7 @@ class CanonicalExecutionBoundary:
             rec.consumed = True
         approved = rec.intent
         result = self._open_risk(
-            adapter=adapter, kind="STRATEGY", intent=approved,
+            adapter=adapter, kind="STRATEGY", intent=approved, risk=guard.strategy_max_loss(approved)[0],
             legs=[{"osi": osi_mod.canonical(leg.osi_key), "action": leg.action, "quantity": leg.quantity}
                   for leg in approved.legs],
             send=lambda: adapter.place_complex_order(preview_id, approved))
@@ -387,7 +403,8 @@ class CanonicalExecutionBoundary:
     def execute_single_leg(self, *, adapter: Any, preview_id: str, intent: OrderIntent,
                            contract: Dict[str, Any], quantity: int, entry_premium: float,
                            stop_premium: float, session_state: str,
-                           last_order_epoch: Optional[float]) -> BrokerResult:
+                           last_order_epoch: Optional[float],
+                        governance: Optional[Dict[str, Any]] = None) -> BrokerResult:
         if not preview_id:
             return BrokerResult(ok=False, mode=getattr(adapter, "mode", "sandbox"),
                                 errors=["Missing preview_id; order must be previewed before placement."])
@@ -435,11 +452,7 @@ class CanonicalExecutionBoundary:
         # risk-opening executor, so the reasoning layer's NO_TRADE is authoritative
         # here. Risk-reducing / protective executors never reach this gate.
         if _governance_enabled():
-            g = gov.evaluate_open_risk(
-                getattr(rec, "governance", None),
-                proposed_side=getattr(intent, "side", None),
-                now_epoch=now_epoch, max_age_seconds=_decision_max_age_seconds(),
-            )
+            g = self._governed(rec, governance, getattr(intent, "side", None), now_epoch)
             if not g.allow:
                 self._previews.pop(str(preview_id), None)
                 return _governance_rejection(adapter, g)
@@ -454,6 +467,7 @@ class CanonicalExecutionBoundary:
         # Send exactly what was previewed, never the copy that came with this request.
         result = self._open_risk(
             adapter=adapter, kind="ENTRY", intent=approved, stop_plan=rec.stop_premium,
+            risk=rec.entry_premium * 100.0 * rec.quantity,
             legs=[{"osi": osi_mod.canonical(approved.osi_key), "action": approved.action,
                    "quantity": approved.quantity}],
             send=lambda: adapter.place_order(preview_id, approved))

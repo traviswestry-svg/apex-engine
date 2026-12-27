@@ -24,7 +24,7 @@ def test_runtime_adapter_wires_canonical_sources_and_diagnostics():
         last_result={"canonical_decision": {"direction": "BULLISH"}, "updated_at": stamp,
                      "volatility_regime": {"status": "NORMAL", "observed_at": stamp}},
         assistant_state={"last_signal": {"signal": "CALL", "received_at": stamp,
-                         "proposed_risk": 1200, "daily_realized_pnl": -125,
+                         "proposed_risk": 800, "daily_realized_pnl": -125,
                          "trades_today": 1,
                          "last_trade_at": (NOW - dt.timedelta(minutes=20)).isoformat()}},
         active_position={}, flow_clusters=[_cluster()],
@@ -32,7 +32,7 @@ def test_runtime_adapter_wires_canonical_sources_and_diagnostics():
         flow_observed_at=stamp, now=NOW,
     )
     assert context["direction"] == "BULLISH"
-    assert context["risk_session"]["proposed_risk"] == 1200
+    assert context["risk_session"]["proposed_risk"] == 800
     assert context["input_diagnostics"]["direction"]["source"] == "canonical_decision.direction"
     assert context["input_diagnostics"]["gamma"]["source"] == "quantdata_flow_snapshot"
     assert context["input_diagnostics"]["risk_session"]["available"] is True

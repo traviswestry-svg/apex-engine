@@ -34,7 +34,7 @@ class TestSessionAuthorityHardening(unittest.TestCase):
         self.assertFalse(rth_open('not a timestamp'))
 
     def test_new_entry_forged_market_open_refused(self):
-        params = dict(contract={'symbol':'SPX','side':'CALL','bid':2.0,'ask':2.1,'quote_age_seconds':1},
+        params = dict(contract={'symbol':'SPX','side':'CALL','expiration':'2026-11-30','bid':2.0,'ask':2.1,'quote_age_seconds':1},
                       quantity=1,entry_premium=2.0,stop_premium=1.0)
         decision = validate_entry(**params, session_state='MARKET_OPEN',
                                   now=when('2026-11-27','13:00'))
@@ -66,12 +66,10 @@ class TestSessionAuthorityHardening(unittest.TestCase):
     def test_entry_calendar_uses_eastern_for_naive_times(self):
         from types import SimpleNamespace
 
-        def leg(action, strike, bid, ask):
-            return SimpleNamespace(action=action, side='CALL', strike=strike, expiration='2026-11-30', quantity=1,
-                                   osi_key=f'SPXW--261130C0{strike}000', bid=bid, ask=ask, quote_age_seconds=1)
-        intent = SimpleNamespace(symbol='SPX', quantity=1, price_effect='NET_DEBIT', limit_price=1.0,
-                                 legs=(leg('BUY_OPEN', 6900, 2.0, 2.1), leg('SELL_OPEN', 6910, 1.0, 1.1)))
-        params = dict(contract={'symbol':'SPX','side':'CALL','bid':2.0,'ask':2.1,'quote_age_seconds':1},
+        def leg(day, action, strike, bid, ask):
+            return SimpleNamespace(action=action, side='CALL', strike=strike, expiration=day.isoformat(), quantity=1,
+                                   osi_key=f'SPXW--{day:%y%m%d}C0{strike}000', bid=bid, ask=ask, quote_age_seconds=1)
+        params = dict(contract={'symbol':'SPX','side':'CALL','expiration':'2026-11-30','bid':2.0,'ask':2.1,'quote_age_seconds':1},
                       quantity=1, entry_premium=2.0, stop_premium=1.0,
                       session_state='MARKET_OPEN')
         for naive, calendar_open in (
@@ -84,6 +82,11 @@ class TestSessionAuthorityHardening(unittest.TestCase):
             for now in (naive, naive.replace(tzinfo=ET),
                         naive.replace(tzinfo=ET).astimezone(dt.timezone.utc)):
                 with self.subTest(now=now):
+                    day = naive.date()
+                    params['contract']['expiration'] = day.isoformat()
+                    intent = SimpleNamespace(
+                        symbol='SPX', quantity=1, price_effect='NET_DEBIT', limit_price=1.0,
+                        legs=(leg(day, 'BUY_OPEN', 6900, 2.0, 2.1), leg(day, 'SELL_OPEN', 6910, 1.0, 1.1)))
                     single = validate_entry(**params, now=now)
                     complex_entry = validate_complex_entry(
                         intent=intent, economics={'max_loss':100},

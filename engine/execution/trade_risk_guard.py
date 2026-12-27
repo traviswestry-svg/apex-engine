@@ -10,7 +10,7 @@ import datetime as dt
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from zoneinfo import ZoneInfo
 from engine.options.spxo_contract_lifecycle import execution_blockers
 from engine.canonical_market_calendar import rth_open, session_schedule
@@ -43,7 +43,7 @@ class RiskLimits:
     symbol_whitelist: tuple = ("SPX", "SPXW")
     sandbox_only: bool = True                     # ETRADE_ENABLE_TRADING flips this
     require_confirmation: bool = True
-    max_contracts: int = 10
+    max_contracts: int = 3
     max_risk_per_trade: float = 2000.0            # dollars
     max_daily_loss: float = 1000.0                # dollars
     no_new_trades_after_et: str = "11:30"         # HH:MM ET
@@ -53,12 +53,17 @@ class RiskLimits:
     max_quote_age_seconds: float = 20.0
     cooldown_seconds: int = 900
 
+    @property
+    def trade_cap(self) -> float:
+        """Most one trade may lose: never more than a whole day's allowance."""
+        return min(abs(self.max_risk_per_trade), abs(self.max_daily_loss))
+
     @classmethod
     def from_env(cls) -> "RiskLimits":
         return cls(
             sandbox_only=not _envb("ETRADE_ENABLE_TRADING", False),
             require_confirmation=_envb("ETRADE_REQUIRE_CONFIRMATION", True),
-            max_contracts=_envi("TRADE_MAX_CONTRACTS", 10),
+            max_contracts=_envi("TRADE_MAX_CONTRACTS", 3),
             max_risk_per_trade=_envf("TRADE_MAX_RISK_PER_TRADE", 2000.0),
             max_daily_loss=_envf("TRADE_MAX_DAILY_LOSS", 1000.0),
             no_new_trades_after_et=os.getenv("TRADE_NO_NEW_AFTER_ET", "11:30"),
@@ -166,6 +171,25 @@ def _num(value: Any) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
+def _same_day_problems(contract: Mapping[str, Any], now: Optional[dt.datetime]) -> List[str]:
+    """Only SPXW contracts that expire today may be opened."""
+    known = osi_mod.parse(contract.get("osi_key") or contract.get("osiKey"))
+    out: List[str] = []
+    if known and known.root != "SPXW":
+        out.append(f"Only SPXW contracts are traded (got {known.root}).")
+    raw = str(contract.get("expiration") or (known.expiration if known else ""))[:10]
+    today = _as_et(now).date()
+    try:
+        expiration = dt.date.fromisoformat(raw)
+    except ValueError:
+        return [*out, "Contract expiration is missing or unreadable."]
+    if expiration < today:
+        out.append(f"Contract expired ({raw}).")
+    elif expiration > today:
+        out.append(f"Only contracts expiring today may be opened (this one expires {raw}).")
+    return out
+
+
 def _quote_problems(bid: Any, ask: Any, age: Any, limits: RiskLimits, name: str = "Quote", *,
                     leg_action: str = "") -> List[str]:
     """A quote must be present, dated, fresh and two-sided, and for single orders not too wide.
@@ -227,13 +251,7 @@ def validate_entry(
     if side not in ("CALL", "PUT"):
         reasons.append("Unsupported or missing option side (V1 single-leg CALL/PUT only).")
 
-    # expiration not in the past
-    exp = str(contract.get("expiration", ""))
-    try:
-        if exp and dt.date.fromisoformat(exp) < (now or dt.datetime.now(EASTERN)).date():
-            reasons.append(f"Contract expired ({exp}).")
-    except Exception:
-        reasons.append("Contract expiration unparseable.")
+    reasons.extend(_same_day_problems(contract, now))
 
     # quote integrity
     reasons.extend(osi_mod.mismatches(contract))
@@ -257,8 +275,8 @@ def validate_entry(
             reasons.append("Entry and stop premium must be above zero.")
         if stop_premium >= entry_premium:
             reasons.append("Stop must be below entry premium for a long option.")
-        if trade_risk > limits.max_risk_per_trade:
-            reasons.append(f"Trade risk ${trade_risk:,.0f} (full premium) exceeds max ${limits.max_risk_per_trade:,.0f}.")
+        if trade_risk > limits.trade_cap:
+            reasons.append(f"Trade risk ${trade_risk:,.0f} (full premium) exceeds max ${limits.trade_cap:,.0f}.")
         offer = _num(ask)
         if offer and entry_premium > offer * 1.05 + 0.10:
             reasons.append(f"Limit ${entry_premium:.2f} is far above the ask ${offer:.2f}.")
@@ -414,6 +432,25 @@ def strategy_max_loss(intent: Any) -> tuple:
     return round(loss, 2), []
 
 
+def strategy_direction(intent: Any) -> str:
+    """BULLISH, BEARISH or NEUTRAL from the legs' own payoff; "" when unreadable."""
+    try:
+        legs = [(1 if leg.action == "BUY_OPEN" else -1, leg.side, float(leg.strike)) for leg in intent.legs]
+        strikes = [strike for _, _, strike in legs]
+        reach = max(strikes) - min(strikes) + 100.0
+
+        def value(spot: float) -> float:
+            return sum(sign * max(0.0, spot - strike if side == "CALL" else strike - spot)
+                       for sign, side, strike in legs)
+        tilt = value(max(strikes) + reach) - value(min(strikes) - reach)
+    except (AttributeError, TypeError, ValueError):
+        return ""
+    # Unequal wings make a condor lopsided without making it a directional bet.
+    if {side for _, side, _ in legs} == {"CALL", "PUT"} and len(legs) == 4:
+        return "NEUTRAL"
+    return "BULLISH" if tilt > 1e-9 else "BEARISH" if tilt < -1e-9 else "NEUTRAL"
+
+
 # ── Complex strategy entry validation ────────────────────────────────────────
 def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
                            limits: Optional[RiskLimits] = None,
@@ -440,6 +477,7 @@ def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
             break
         identity = {name: getattr(leg, name, None) for name in ("osi_key", "side", "strike", "expiration")}
         reasons.extend(osi_mod.mismatches(identity))
+        reasons.extend(_same_day_problems(identity, now))
         reasons.extend(execution_blockers(identity))
         reasons.extend(_quote_problems(getattr(leg, "bid", None), getattr(leg, "ask", None),
                                        getattr(leg, "quote_age_seconds", None), limits,
@@ -447,8 +485,8 @@ def validate_complex_entry(*, intent: Any, economics: Dict[str, Any],
                                        leg_action=str(getattr(leg, "action", "") or "LEG")))
     max_loss, structure = strategy_max_loss(intent)
     reasons.extend(structure)
-    if max_loss is not None and max_loss > limits.max_risk_per_trade:
-        reasons.append(f"Strategy risk ${max_loss:,.0f} exceeds max ${limits.max_risk_per_trade:,.0f}.")
+    if max_loss is not None and max_loss > limits.trade_cap:
+        reasons.append(f"Strategy risk ${max_loss:,.0f} exceeds max ${limits.trade_cap:,.0f}.")
     if max_loss is not None and all(_num(leg.bid) is not None and _num(leg.ask) for leg in legs):
         # What the order would cost if every leg traded at its quote.
         natural = sum(_num(leg.ask) if leg.action == "BUY_OPEN" else -_num(leg.bid) for leg in legs)

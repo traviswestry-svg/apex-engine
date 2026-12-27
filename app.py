@@ -7143,6 +7143,11 @@ def tv_signal():
     if item.kind == _tv_guard.REJECT:
         print(f"WEBHOOK REJECTED ({item.reason}): action={item.action[:40]!r} side={item.side!r} "
               f"ticker={ticker[:20]!r} bar_age={item.bar_age_seconds}", flush=True)
+        with STATE_LOCK:
+            SCANNER_STATE["tv_rejected_log"] = ([{
+                "received_at": now.isoformat(), "reason": item.reason, "action": item.action[:40],
+                "side": item.side, "ticker": ticker[:20], "bar_age_seconds": item.bar_age_seconds,
+            }] + list(SCANNER_STATE.get("tv_rejected_log") or []))[:50]
         return jsonify({"ok": False, "error": item.reason, **summary}), item.http_status
     key = _tv_guard.event_key(payload, item)
     if not _TV_EVENTS.claim(key, item, ticker=ticker, now=now):
@@ -7166,7 +7171,8 @@ def api_tv_management_log():
     """Recent Pine exit/target/stop messages. Informational only."""
     with STATE_LOCK:
         log = list(SCANNER_STATE.get("tv_management_log") or [])
-    return jsonify({"ok": True, "count": len(log), "events": log})
+        rejected = list(SCANNER_STATE.get("tv_rejected_log") or [])
+    return jsonify({"ok": True, "count": len(log), "events": log, "rejected": rejected})
 
 
 def _process_tv_entry(payload: Dict[str, Any], ticker: str, item: Any):
