@@ -1,0 +1,232 @@
+{
+  "release": "69.10.50",
+  "revision": "ci-regression-repair-review-candidate",
+  "base": "Exact APEX_69_10_50_Execution_Safety_Deployment_Kit.zip over apex-engine-main(20261226-203625).zip",
+  "base_original_zip_sha256": "7dc1be001441ef0307ffceda0fd51c89babceea2a88c241bd3c5c2d9e7f1a65c",
+  "base_release_zip_sha256": "b2381dc1370067295d5bb2f5114c10fcc01966d0b4953210cc32c33be2b337dd",
+  "merge_ready": false,
+  "opening_authority": false,
+  "files": [
+    {
+      "path": "app.py",
+      "base_sha256": "0b4e23ee8593c7e1dbadce439d583414f9739684de60dca1455e90486466a759",
+      "sha256": "7db19a669d41ecb8ee86e5c6eece5c88ae451a54fb7079a80e506d81720ba06f",
+      "bytes": 789516
+    },
+    {
+      "path": "config/apex_capability_registry.yaml",
+      "base_sha256": "653e21205f5ec0d76e7f4f46431dd19bab5d0a5692d85a3faf5bcd186caef25f",
+      "sha256": "d156d84ad6cfbc5463cb04043e4d93f190947a41b34b3a829e765b160d1b0c5e",
+      "bytes": 75544
+    },
+    {
+      "path": "config/apex_release_manifest.json",
+      "base_sha256": "65e7c6b1103cb5f1df4903a0bb7a4fca5bfa16aa0163e29f4c93109e85ebfcd4",
+      "sha256": "74509592f0100e90c902aa84faf556427971c9a7e8e1871a73954cadff0f2574",
+      "bytes": 43673
+    },
+    {
+      "path": "engine/brokers/etrade_adapter.py",
+      "base_sha256": "d8231ae214eaf8d2ac4886026e9686bcf206f0c4e066741e2ba3e63904a03426",
+      "sha256": "d00f56b79f48c07f95baec34a05a9460f96cc0e1c61a1f508e4e42e3f6e072c1",
+      "bytes": 26437
+    },
+    {
+      "path": "engine/configuration_governance.py",
+      "base_sha256": "34743e2949b92935cf1fa1c6ab1f76a1529c5445acef1c9f484e98621c376192",
+      "sha256": "900189318d41710076c8a3a8b4ffb72642c9f093775ec7ff1a612b0c57d66988",
+      "bytes": 167263
+    },
+    {
+      "path": "engine/execution/trade_routes.py",
+      "base_sha256": "d76964c54ce350fbeedf080e24a2aa84987c0ca4ebabb5d1f073c6b930b1c455",
+      "sha256": "b602a3dfd62aaf79c3a2fdb0e9564fd4ded48b444486cb9c109412d270e5c5a4",
+      "bytes": 44986
+    },
+    {
+      "path": "engine/feature_store_db.py",
+      "base_sha256": "cc06bd6bd609fe1ee15d90759388a4cc10008154822377df8aa02d96c7bde366",
+      "sha256": "a7621f978e32b6bd957e78fca52f5026d9cefa889c2acbf2362b100e12bd6548",
+      "bytes": 28506
+    },
+    {
+      "path": "engine/flow_confirmation.py",
+      "base_sha256": "3df38acd0d36970525dc1c957dd12c41a20aa6a3a52fb454bdc91a0f0e2f883e",
+      "sha256": "e6d9c534d0cb11a68d16c5ad54b98e50ed4eb1bea7897438d7305052a0d3d689",
+      "bytes": 12050
+    },
+    {
+      "path": "engine/flow_tape.py",
+      "base_sha256": "d64a1ae7a8a00ac2eb7d6705441c9cad8526846bc5a15d01a5ad0159c9b098b0",
+      "sha256": "d810f4a24a7e7330e81f5e636d89d22cf86a434f14e7c9dcd298e2825636cae2",
+      "bytes": 22407
+    },
+    {
+      "path": "engine/options/options_data_bus.py",
+      "base_sha256": "d2b79cb12358b3837e44fd2be7181ba16dd33e3cb22f206916d1eb06e74cde7a",
+      "sha256": "177a93114c71bd6f8bb84d7ea3905960c56609d0939a903ca69b75183212977c",
+      "bytes": 12339
+    },
+    {
+      "path": "engine/outcome_grader.py",
+      "base_sha256": "c2c505f305e941c1797df21284aec259424bff9f53791729a309fe1a65c09776",
+      "sha256": "08ac3d91cd50c61ebf452fe4591ede5d0a9a474e19d5aa3762f229d1e92cff62",
+      "bytes": 10171
+    },
+    {
+      "path": "engine/quantdata_confirmation_risk_policy.py",
+      "base_sha256": "3bac7902d50b2486dc46fc9e20363e5aed6429bd1b6f750a07522fcb813ce0c1",
+      "sha256": "a0b36bb623d0d64ab077f944d7fc37839d4999897d89833ee06582600154cbcf",
+      "bytes": 16537
+    },
+    {
+      "path": "engine/quantdata_runtime_context.py",
+      "base_sha256": "1e4e24d558262425b1f17df4980d262dc1a38ca0dda5664fc64c52faf27ad9e0",
+      "sha256": "25d4222f9ccb5cedf0f9044a70067e5a8ef0d2ef16146405e68e41b46dcc8948",
+      "bytes": 10867
+    },
+    {
+      "path": "engine/tv_webhook_guard.py",
+      "base_sha256": "6dccf5cbf9937cc1ed3c48be8e7d0ad71393a9ad8339ba68d78e15bdddcc1212",
+      "sha256": "a31cf6a48cc4c7e4743d3cacf89b968eedd285948f9757f5bbc545d0e8a88595",
+      "bytes": 12178
+    },
+    {
+      "path": "signal_evaluator.py",
+      "base_sha256": "aee7dc577a63e4abefc980b951a0464c96b5696d09f1804dc170e1e44293623e",
+      "sha256": "3a282cc5d8cf14c0c81055da4057781912660d8da84213c01871d893596dd54b",
+      "bytes": 22542
+    },
+    {
+      "path": "tests/test_apex47_evidence_pipeline.py",
+      "base_sha256": "79c64024c60b8757f6161b437c4ec04971ab8d9f0e5f34ac3c001df345506f1c",
+      "sha256": "53387e391c1ddd2286bf451c3c6a6a3793236113f5bafa87451ed979fa4c9779",
+      "bytes": 2014
+    },
+    {
+      "path": "tests/test_apex_68_1_calibration_and_simulated_learning.py",
+      "base_sha256": "cec854bb99c153904da2b80e0fc9c5bd7331a009be5c4a9aef1b26bcd579f884",
+      "sha256": "230423a0ec914bd4c9c8905b31d5986dbee3ad2b55b32ee4ae800467042e023a",
+      "bytes": 3042
+    },
+    {
+      "path": "tests/test_apex_69_0_unified_historical_evidence_lifecycle.py",
+      "base_sha256": "9839a94c02b9a8d108868e78e30eb1b2f6bb148f9b3343860a15a443d7cd8f1a",
+      "sha256": "a55712c75e59eff564d7ecf8444c6e64f9892bd014b950f4a869769a3a566410",
+      "bytes": 3691
+    },
+    {
+      "path": "tests/test_apex_69_10_14_canonical_gamma_evidence_identity_decision_time_provenance.py",
+      "base_sha256": "6f24648947d0d9311bd1e2764e9cef79352a3bbffedf3f80b9d7817d6f581505",
+      "sha256": "e9e1e19aedb54bb81c34a3b00a0b581c26ceda209283cd650eb72a5bb871f595",
+      "bytes": 27587
+    },
+    {
+      "path": "tests/test_apex_69_10_39_traderspost_auth_check.py",
+      "base_sha256": "8085e9bfb9c4b6d2f6edec2608ce3b89fad3d963423d46f0d21c090552cb1824",
+      "sha256": "722e8b2afb36dd1bc5b25f2096261ac72a01a5e4d78f74e15f9fc8346f52f78c",
+      "bytes": 4550
+    },
+    {
+      "path": "tests/test_apex_69_10_39_traderspost_paper.py",
+      "base_sha256": "6e8bac1a7c1c0703f2e087244fd4e64d10d13dd58db3f2199c0ae5bcb8b25c2d",
+      "sha256": "7057f9dabcd2c3ced3298a2bbc76b01adf4717db567efeb8db76ffa8b233b691",
+      "bytes": 3717
+    },
+    {
+      "path": "tests/test_apex_69_10_48_1_runtime_context_wiring_closure.py",
+      "base_sha256": "25f74561de8064ea1735aea3bf3ffb83106b6f66c92130650fb15e8f2e3471bd",
+      "sha256": "36df7d62a36b3fa080d9d3b656ef0472fb51d145b30783f144ee1ff905486030",
+      "bytes": 7979
+    },
+    {
+      "path": "tests/test_apex_69_10_48_quantdata_confirmation_risk_policy_closure.py",
+      "base_sha256": "511d345abef4088bb82dd596a63b6bc46152fcb7dbebd2bfc17c2c85c96a479f",
+      "sha256": "77207eb4ac92e10a1d20d55ff9872298630b1ebf41c647bd06f56e9b45646efe",
+      "bytes": 7842
+    },
+    {
+      "path": "tests/test_apex_69_10_49_dual_horizon.py",
+      "base_sha256": "ee17ce67c707bc9a59aedfb51da81ef99f549912543288c7d70be7ddf21c3769",
+      "sha256": "8556221a89b1517208a81e5b38679614ebda8e838f00d87bc2407b78f15e419b",
+      "bytes": 1826
+    },
+    {
+      "path": "tests/test_apex_69_4_1_production_flow_hook_pre_governance_capture.py",
+      "base_sha256": "7a914c1cc99b4a2b21a0bec82fe8c376483542abd8cac14fe855a3cec1c3d2bf",
+      "sha256": "c3b5449c3dc23195b5fd649d29adf62d78b881575c0b3d06bad62a150d3b9a0b",
+      "bytes": 2564
+    },
+    {
+      "path": "tests/test_apex_69_9_5_five_minute_observation_integrity.py",
+      "base_sha256": "36f5497f48f92f4de860a0a3d5e12cf871a612c78e4e53771aa4b965eec4c4ac",
+      "sha256": "33f73657604877ef81af995ddf2c2873350b84ede17b4123a61d1c6052ac53e8",
+      "bytes": 14707
+    },
+    {
+      "path": "tests/test_apex_session_authority_hardening.py",
+      "base_sha256": "b68a513b3995d7e85c25e13a7d4c8c3d699c9a1a2e02be48835499ee551c2ac5",
+      "sha256": "69b2ad01ee21aabcd99de86f7b9fb1d25dbf33d210c94ea99280e8753c943a15",
+      "bytes": 7681
+    },
+    {
+      "path": "tests/test_audit_steps_1_3.py",
+      "base_sha256": "b860af7406c66e98d494fa808222503c057662965e48f04faac5e18ed0ce9989",
+      "sha256": "92bb7965d3fc0f2edf8e1ab01ba47d36d2298faf41887ac57443ae9f1c8c7a9a",
+      "bytes": 19248
+    },
+    {
+      "path": "tests/test_chain_quality.py",
+      "base_sha256": "71383a9bd6285ed76c715771eabd03670a70b931fd7650a1f3d85b292068a105",
+      "sha256": "843dd64f2780d6bcc1fdcc75695f9488265765784f3bc568dfc8e35b06438c73",
+      "bytes": 4011
+    },
+    {
+      "path": "tests/test_feature_store.py",
+      "base_sha256": "d758ba4df85c5ab38e387d20e736d448b9c73b1527fe57f355af5825d6538a19",
+      "sha256": "027a2d557814ae210d3ef8afefd75eca11bf5e46493c26cb2593289eefe5b133",
+      "bytes": 25144
+    },
+    {
+      "path": "tests/test_feature_store_writer.py",
+      "base_sha256": "7f1c15ed830be382cc636acf74d3d343288f62729ef4b3aa1ee119ba96363d9c",
+      "sha256": "a517e9f177717c963b4ba84aab950d6bbd3e142fdac9358354a50165464e67ed",
+      "bytes": 15014
+    },
+    {
+      "path": "tests/test_flow_confirmation.py",
+      "base_sha256": "2498793e3aa19b38da6d832d0e5f16c0fa5523f2ec37869214c0dd0e8bdf474a",
+      "sha256": "813d2fdea09872c99984057b6a4453556785c87875797ad17ae24fd244f281b9",
+      "bytes": 4734
+    },
+    {
+      "path": "tests/test_historical_similarity.py",
+      "base_sha256": "9d66a1c4ddd60f02c6d80dc8573beab4a9971c0dda1e6f3668f839dce5d18260",
+      "sha256": "1975e1c4d3243dc89d6b642b278a887402c28779b822c302d4292e7705391cea",
+      "bytes": 3676
+    },
+    {
+      "path": "tests/test_learning_calibration.py",
+      "base_sha256": "76017f2f1d66788992ef33d2ae20e5179073316defa9f0dedc22e28f511866ec",
+      "sha256": "a745859367dda7b35d53fa3a671b7d4643a96af358f209baac28c994ae2c8acd",
+      "bytes": 3005
+    },
+    {
+      "path": "tests/test_signal_log_rehydrate.py",
+      "base_sha256": "480625058180c164684151bf6439bdead2f39b5575eef59290da4f4f9d17ae29",
+      "sha256": "9ef6b7bd99606e8793c283dfd935e82d9aa7c08123c6bf1b2ad1f58a27da95c6",
+      "bytes": 3667
+    },
+    {
+      "path": "tests/test_trade_command.py",
+      "base_sha256": "a682339b4a0a3bdcfc492eace2b9547386e7e8c7c58efde6d0a6bdf70daead07",
+      "sha256": "c76527dce3f2557c2fc7cca570b0c8dfa4a651c622a5b4a32fadf1684b649a70",
+      "bytes": 14743
+    }
+  ],
+  "final_local_pytest": {
+    "failed": 43,
+    "passed": 3602,
+    "skipped": 1
+  }
+}
