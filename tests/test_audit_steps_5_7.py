@@ -43,7 +43,7 @@ class Desk:
             "APEX_LIVE_ORDER_ROUTING_ENABLED": "true", "ETRADE_REQUIRE_CONFIRMATION": "true",
             "ETRADE_CONSUMER_KEY": "k", "ETRADE_CONSUMER_SECRET": "s", "ETRADE_OAUTH_TOKEN": "t",
             "ETRADE_OAUTH_TOKEN_SECRET": "ts", "ETRADE_ACCOUNT_ID_KEY": "acct", "ETRADE_ENV": "sandbox",
-            "TRADE_MAX_RISK_PER_TRADE": "2000", "TRADE_MAX_DAILY_LOSS": "1000", "TRADE_MAX_TRADES_PER_DAY": "3",
+            "TRADE_MAX_RISK_PER_TRADE": "2000", "TRADE_MAX_DAILY_LOSS": "5000", "TRADE_MAX_TRADES_PER_DAY": "3",
             "TRADE_COOLDOWN_SEC": "0", "TRADE_NO_NEW_AFTER_ET": "11:30", "TRADE_ENTRY_START_ET": "09:35",
             "APEX_EXECUTION_GOVERNANCE_ENABLED": "true",
         }.items():
@@ -117,7 +117,7 @@ def fill_limits(order):
 
 
 # ── the plan's proof for step 7 ───────────────────────────────────────────
-def test_proof_timeout_partial_fill_rejected_stop_then_flatten(desk, monkeypatch):
+def test_proof_timeout_partial_fill_rejected_stop_ends_flat(desk, monkeypatch):
     monkeypatch.setenv("TRADE_MAX_RISK_PER_TRADE", "4000")
     b = desk.broker
     b.fill, b.fail_place = fill_entries(1), "timeout"      # accepted, 1 of 3 filled, reply lost
@@ -129,11 +129,12 @@ def test_proof_timeout_partial_fill_rejected_stop_then_flatten(desk, monkeypatch
     assert not again["ok"]
     assert len(b.of(action="BUY_OPEN")) == 1                # exactly one entry at the broker
 
+    b.fill = lambda order: 0
     desk.ticks(2)
     assert b.held(CALL) == 1 and b.stop_cover(CALL) == 0
-    assert any("NO STOP on 1 x SPXW" in a for a in desk.alerts)
+    assert any("closing SPXW" in a and "refused the stop" in a for a in desk.alerts)
     view = desk.http.get("/api/trade/spx/order-safety?check=1").get_json()["data"]
-    assert view["prepared"][0]["quantity"] == 1 and any("no stop" in x for x in view["entry_blockers"])
+    assert list(view["forced"].values()) and any("no stop" in x for x in view["entry_blockers"])
 
     b.fill = fill_limits
     result = desk.post("flatten", confirmed=True)
@@ -229,17 +230,14 @@ def test_partial_fills_are_covered_as_they_arrive(desk, monkeypatch):
 
 
 @pytest.mark.parametrize("where", ["reject_stop_preview", "reject_stops"])
-def test_refused_stop_alerts_once_and_closing_order_can_be_confirmed(desk, where):
+def test_refused_stop_sells_at_once_without_waiting_for_the_user(desk, where):
     setattr(desk.broker, where, True)
-    desk.broker.fill = fill_entries()
-    desk.enter()
-    desk.ticks(5)
-    assert len([a for a in desk.alerts if "NO STOP" in a]) == 1
     desk.broker.fill = fill_limits
-    assert not desk.post("close-position", osi_key=CALL)["ok"]            # needs confirmation
-    assert desk.post("close-position", osi_key=CALL, confirmed=True)["ok"]
+    desk.enter(qty=2)
+    assert desk.broker.held(CALL) == 0            # sold inside the entry request itself
     desk.ticks(2)
-    assert desk.broker.held(CALL) == 0
+    assert len([a for a in desk.alerts if "closing SPXW" in a]) == 1
+    assert safety_state.store().open_entries() == []
     assert desk.http.get("/api/trade/spx/order-safety").get_json()["data"]["prepared"] == []
 
 
@@ -362,14 +360,16 @@ def test_worker_reads_nothing_when_idle(desk):
     assert desk.orders.pending() is False and desk.broker.calls == []
 
 
-def test_second_trade_in_the_same_contract_is_refused_but_another_is_fine(desk):
+def test_only_one_position_at_a_time(desk):
     desk.broker.fill = fill_entries()
     desk.enter()
-    assert any("already has an open trade" in e for e in desk.enter()["errors"])
     desk.decision["direction"] = "BEARISH"
+    refused = desk.enter(key=PUT, entry=8.0, stop=5.0)
+    assert not refused["ok"] and any("one at a time" in e for e in refused["errors"])
+    desk.broker.fill = fill_limits
+    desk.post("close-position", osi_key=CALL, confirmed=True)
+    desk.ticks(1)
     assert desk.enter(key=PUT, entry=8.0, stop=5.0)["ok"]
-    desk.ticks(3)
-    assert desk.protected(CALL) and desk.protected(PUT)
 
 
 def test_late_arrival_is_adopted_and_protected(desk):
@@ -440,13 +440,14 @@ def test_kill_switch_survives_restarts_blocks_entry_allows_exit(desk):
     assert desk.post("close-position", osi_key=CALL, confirmed=True)["ok"] and desk.broker.held(CALL) == 0
 
 
-@pytest.mark.parametrize("sale,allowed", [(3.0, False), (0.05, False), (3.05, True)])
-def test_daily_loss_counts_manual_trades_and_blocks_only_entries(desk, sale, allowed):
+@pytest.mark.parametrize("sale,allowed", [(3.0, False), (0.05, False), (9.0, True)])
+def test_daily_loss_counts_manual_trades_and_blocks_only_entries(desk, monkeypatch, sale, allowed):
+    monkeypatch.setenv("TRADE_MAX_DAILY_LOSS", "1000")
     # bought 1 at 13.00, sold at `sale`; $1,000.00 is the limit
     desk.broker.add("BUY_OPEN", PUT, 1, 13.0, 40)
     desk.broker.add("SELL_CLOSE", PUT, 1, sale, 30)
     desk.restart()
-    result = desk.enter()
+    result = desk.enter(key="SPXW--261222C06920000", entry=2.0, stop=1.5)
     assert result["ok"] is allowed
     if not allowed:
         assert any("Daily loss limit reached" in e for e in result["errors"])
@@ -533,7 +534,7 @@ def test_production_boundary_always_has_the_safety_gate():
 
 # ── step 6 ────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("change,reason", [
-    (dict(qty=50), "exceeds max"), (dict(qty=3), "full premium"), (dict(entry=21.0, stop=20.0), "full premium"),
+    (dict(qty=50), "exceeds max"), (dict(qty=3), "full premium"), (dict(qty=4, key="SPXW--261222C06920000", entry=2.0, stop=1.5), "Quantity 4 exceeds max"), (dict(entry=21.0, stop=20.0), "full premium"),
     (dict(entry=14.0), "far above the ask"), (dict(key="SPXW--261222C06950000", entry=1.0, stop=0.5), "not a tradable market"),
     (dict(key="SPXW--261222C09999000"), "No live server quote"), (dict(key="SPX"), "not a full option symbol"),
     (dict(key="SPX---261222C06900000"), "No live server quote"), (dict(entry="nan"), "must be numbers"),
@@ -592,7 +593,7 @@ def test_valid_vertical_previews_with_server_computed_loss_and_places(desk):
     (strategy([leg("SELL_OPEN", "PUT", 6850), leg("BUY_OPEN", "CALL", 6910)], "NET_CREDIT"), "Uncovered short put"),
     (strategy([leg("BUY_OPEN", "CALL", 6900), leg("SELL_OPEN", "CALL", 6910, 3)]), "same quantity"),
     (strategy([leg("BUY_OPEN", "CALL", 6900, 50), leg("SELL_OPEN", "CALL", 6910, 50)], qty=50), "quantity must be"),
-    (strategy([leg("BUY_OPEN", "CALL", 6900, 5), leg("SELL_OPEN", "CALL", 6910, 5)], qty=5), "exceeds max $2,000"),
+    (strategy([leg("BUY_OPEN", "CALL", 6900, 5), leg("SELL_OPEN", "CALL", 6910, 5)], qty=5), "between 1 and 3"),
     (strategy([leg("BUY_OPEN", "CALL", 6900), leg("SELL_OPEN", "CALL", 6950)]), "not a tradable market"),
     (strategy(VERTICAL, limit=9.0), "gives away more"),
     (strategy(VERTICAL, "NET_CREDIT", 12.0), "show no risk"),

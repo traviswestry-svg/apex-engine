@@ -35,7 +35,7 @@ def _context(now=None):
                   "call_wall": 6050, "put_wall": 5950},
         "volatility": {"status": "NORMAL", "observed_at": stamp},
         "tradingview": {"signal": "CALL", "observed_at": stamp},
-        "risk_session": {"proposed_risk": 1500, "daily_realized_pnl": -100,
+        "risk_session": {"proposed_risk": 800, "daily_realized_pnl": -100,
                          "trades_today": 1,
                          "last_trade_at": (now - dt.timedelta(minutes=20)).isoformat()},
     }

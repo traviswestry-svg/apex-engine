@@ -552,7 +552,7 @@ def register_trade_routes(
             adapter=_adapter(), preview_id=preview_id, intent=intent, contract=contract,
             quantity=qty, entry_premium=entry, stop_premium=stop,
             session_state=_server_spx_session(),
-            last_order_epoch=_last_entry_epoch(),
+            last_order_epoch=_last_entry_epoch(), governance=_governance_snapshot(),
         )
         if (r.data or {}).get("risk"):
             audit("RISK_REJECTION", {"stage": "place_entry", "risk": (r.data or {}).get("risk")})
@@ -679,9 +679,13 @@ def register_trade_routes(
             return jsonify(envelope(False, errors=errors))
         r = get_execution_boundary().execute_complex(
             adapter=_adapter(), preview_id=str(body.get("preview_id")), intent=intent,
-            economics={"direction": (body.get("economics") or {}).get("direction")},
-            session_state=_server_spx_session(),
-            last_order_epoch=_last_entry_epoch())
+            economics={}, session_state=_server_spx_session(),
+            last_order_epoch=_last_entry_epoch(), governance=_governance_snapshot())
+        if r.ok or r.outcome == "UNKNOWN":
+            try:
+                orders.sync()
+            except Exception as exc:
+                print(f"post-entry sync failed (worker will retry): {type(exc).__name__}: {exc}", flush=True)
         audit("COMPLEX_ORDER_PLACED", {"ok": r.ok, "outcome": r.outcome, "strategy": intent.strategy,
                                        "legs": len(intent.legs), "preview_id": body.get("preview_id")})
         state = "SUBMITTED" if r.ok else "UNKNOWN" if r.outcome == "UNKNOWN" else "BLOCKED"

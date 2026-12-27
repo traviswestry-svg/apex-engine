@@ -4,8 +4,10 @@ Rules this module enforces:
 
 * An order is written to disk before it is sent. If the reply is lost the row is
   UNKNOWN, and nothing new opens until E*TRADE's own order list settles it.
-* Filled contracts get a resting stop at E*TRADE. If the stop is refused, the user
-  is alerted and a closing order is prepared for them to confirm.
+* Filled contracts get a resting stop at E*TRADE. If the stop is refused, the
+  position is sold at once. If the user cancels the stop at E*TRADE, they are
+  alerted and a closing order is prepared for them to confirm.
+* No APEX position outlives its time limit (TRADE_MAX_HOLD_SEC, TRADE_FLAT_BY_ET).
 * Closing risk is never blocked by the kill switch, loss limit or trade count.
 * "Flat" is only reported when E*TRADE shows zero contracts.
 
@@ -17,7 +19,7 @@ import datetime as dt
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from engine.canonical_market_calendar import rth_open
 from engine.execution import osi as osi_mod
@@ -47,6 +49,25 @@ def _max_trades_per_day() -> int:
         return max(0, int(float(os.getenv("TRADE_MAX_TRADES_PER_DAY", "3"))))
     except ValueError:
         return 0  # unreadable limit: allow nothing
+
+
+def _max_hold_seconds() -> float:
+    try:
+        value = float(os.getenv("TRADE_MAX_HOLD_SEC", "300"))
+    except ValueError:
+        value = 0.0
+    return value if value > 0 else 300.0
+
+
+def _flat_by_minutes() -> int:
+    """Minutes after midnight ET; an unreadable setting falls back to 11:55."""
+    try:
+        hour, minute = os.getenv("TRADE_FLAT_BY_ET", "11:55").split(":")
+        if 0 <= int(hour) < 24 and 0 <= int(minute) < 60:
+            return int(hour) * 60 + int(minute)
+    except ValueError:
+        pass
+    return 11 * 60 + 55
 
 
 class Book:
@@ -160,7 +181,7 @@ class OrderManager:
 
     # ── reading the broker ────────────────────────────────────────────────
     def _read(self, adapter: Any, *, positions: bool = True) -> Tuple[Optional[Book], str]:
-        days = [r["trade_date"] for r in self.store.live_orders() + self.store.open_entries()]
+        days = [r["trade_date"] for r in self.store.live_orders() + self._open_trades()]
         first = min([*days, today_et(self._clock())])
         listing = adapter.list_orders(dt.date.fromisoformat(first), dt.date.fromisoformat(today_et(self._clock())))
         if not listing.ok:
@@ -220,16 +241,24 @@ class OrderManager:
         legs = order["legs"]
         if row["osi"]:
             legs = [leg for leg in legs if leg["osi"] == row["osi"]] or legs
-        filled = min((leg["filled"] for leg in legs), default=0)
+        # Any filled leg is a position, even when the other legs have not filled.
+        filled = max((leg["filled"] for leg in legs), default=0)
         price = legs[0]["avg_price"] if len(legs) == 1 else None
-        if (order["status"], filled, price) != (row["status"], row["filled_qty"], row["avg_price"]):
-            self.store.update_order(row["client_order_id"], status=order["status"], filled_qty=filled, avg_price=price)
+        by_leg = {(leg["osi"], leg["action"]): leg["filled"] for leg in order["legs"]}
+        mine = [{**leg, "filled": by_leg.get((leg["osi"], leg["action"]), 0)} for leg in row["legs"]]
+        if (order["status"], filled, price, mine) != (row["status"], row["filled_qty"], row["avg_price"], row["legs"]):
+            first_fill = {}
+            if filled and not row["filled_epoch"]:
+                now = self._clock()
+                first_fill["filled_epoch"] = min(now, max(row["created_epoch"], order["executed_epoch"] or now))
+            self.store.update_order(row["client_order_id"], status=order["status"], filled_qty=filled,
+                                    avg_price=price, legs=mine, **first_fill)
             audit("ORDER_STATUS", {"client_order_id": row["client_order_id"], "order_id": row["order_id"],
                                    "status": order["status"], "filled": filled})
 
     # ── gate for opening risk ─────────────────────────────────────────────
-    def entry_blockers(self, adapter: Any, contracts: Iterable[str] = ()) -> List[str]:
-        """Reasons not to open anything now. Empty means allowed.
+    def entry_blockers(self, adapter: Any, risk: float = 0.0) -> List[str]:
+        """Reasons not to open a trade that can lose ``risk`` dollars. Empty means allowed.
 
         Runs immediately before the broker call. Whatever cannot be verified blocks.
         """
@@ -240,12 +269,12 @@ class OrderManager:
             trades = self.store.open_entries()
             if any(r["filled_qty"] and r["protection"] not in ("STOP_WORKING", "EXIT_WORKING") for r in trades):
                 out.append("An open position has no stop at E*TRADE. Close it or set its stop first.")
-            if {r["osi"] for r in trades} & set(contracts):
-                out.append("APEX already has an open trade in this contract.")
+            if self._open_trades():
+                out.append("APEX already has an open position or a working entry; only one at a time.")
             if (self.store.get("flatten") or {}).get("active"):
                 out.append("Flatten is in progress.")
             if not out:
-                out.extend(self._limit_blockers(adapter))
+                out.extend(self._limit_blockers(adapter, risk))
         except Exception as exc:
             out.append(f"Safety state could not be checked ({type(exc).__name__}); refusing to open risk.")
         # Read last, so a switch thrown while E*TRADE was answering still counts.
@@ -254,9 +283,12 @@ class OrderManager:
             out.append(f"Kill switch is on ({switch.get('reason') or 'MANUAL'}).")
         return out
 
-    def _limit_blockers(self, adapter: Any) -> List[str]:
+    def _open_trades(self) -> List[Dict[str, Any]]:
+        return self.store.open_entries() + self.store.open_strategies()
+
+    def _limit_blockers(self, adapter: Any, risk: float) -> List[str]:
         day = today_et(self._clock())
-        book, problem = self._read(adapter, positions=False)
+        book, problem = self._read(adapter)
         if book is None:
             return [f"Today's E*TRADE orders could not be read ({problem}); limits cannot be verified."]
         self._apply(book)
@@ -269,6 +301,24 @@ class OrderManager:
             out.append(f"Today's result cannot be verified: no opening price for {', '.join(unknown)}.")
         if realized <= -abs(limit):
             out.append(f"Daily loss limit reached: ${realized:,.2f} today, limit ${abs(limit):,.0f}.")
+        else:
+            # Profits do not enlarge the allowance; losses shrink it.
+            left = abs(limit) + min(0.0, realized)
+            if risk > left + 0.005:
+                out.append(f"This trade can lose ${risk:,.0f}, but only ${left:,.0f} is left of today's "
+                           f"${abs(limit):,.0f} loss limit.")
+        # The one-position rule includes same-day SPXW trades placed by hand.
+        if not book.positions_ok:
+            out.append("E*TRADE positions could not be read; open positions cannot be verified.")
+        for key in sorted({leg["osi"] for o in book.orders for leg in o["legs"]} | set(book.positions)):
+            contract = osi_mod.parse(key)
+            if not contract or contract.root not in INDEX_ROOTS or contract.expiration != day:
+                continue
+            if book.positions.get(key) or book.held(key)[0]:
+                out.append(f"A position is already open: {contract.label}. Only one at a time.")
+            elif any(leg["osi"] == key and leg["action"] in _OPENING
+                     for o in book.working_on(key) for leg in o["legs"]):
+                out.append(f"An entry order is already working: {contract.label}. Only one at a time.")
         if trades >= _max_trades_per_day():
             out.append(f"Daily trade limit reached: {trades} of {_max_trades_per_day()}.")
         return out
@@ -342,13 +392,15 @@ class OrderManager:
         return osi_mod.round_up(ask * (1 + extra)) if ask > 0 else None
 
     # ── protection ────────────────────────────────────────────────────────
-    def _protect(self, entry: Dict[str, Any], book: Book, *, retry: bool = False) -> None:
-        """Make resting stop + working exit quantity equal the contracts held."""
+    def _protect(self, entry: Dict[str, Any], book: Book, *, retry: bool = False,
+                 report_refusal: bool = False) -> None:
+        """Make resting stop + working exit quantity equal the contracts held.
+
+        A refused stop closes the position, unless ``report_refusal`` leaves the
+        next step to the caller.
+        """
         eid, key = entry["client_order_id"], entry["osi"]
-        contract = osi_mod.parse(key)
-        if contract is None or contract.expiration < today_et(self._clock()):
-            self.store.update_order(eid, closed=1, protection="EXPIRED")
-            self.store.delete("prepared:" + eid)
+        if self._expired(entry):
             return
         kids = self.store.children(eid)
         mine = entry["filled_qty"] - sum(k["filled_qty"] for k in kids)
@@ -358,15 +410,7 @@ class OrderManager:
         stops = [k for k in live if k["kind"] == "STOP"]
         exits = [k for k in live if k["kind"] != "STOP"]
         if held == 0:
-            for stop in stops:
-                if stop["order_id"] and stop["status"] == "WORKING":
-                    self._request_cancel(stop)
-            if entry["status"] not in LIVE and not live and entry["filled_qty"]:
-                self.store.update_order(eid, closed=1, protection="FLAT")
-                self.store.delete("prepared:" + eid)
-                last = next((k for k in reversed(kids) if k["filled_qty"]), None)
-                how = f"{last['kind'].lower()} filled at ${last['avg_price']}" if last else "closed outside APEX"
-                self._tell(f"closed:{eid}", f"APEX: {self._label(key)} is closed ({how}).")
+            self._finish(entry, kids)
             return
         if any(k["status"] in UNRESOLVED for k in live):
             return  # a lost reply is settled before anything else is sent
@@ -395,7 +439,7 @@ class OrderManager:
             if entry["protection"] == "UNPROTECTED":
                 return
             if last["status"] == "REJECTED":
-                return self._unprotected(entry, need, f"E*TRADE refused the stop: {last['note'] or 'no reason given'}")
+                return self._force_exit(entry, book, f"E*TRADE refused the stop: {last['note'] or 'no reason given'}")
             if last["status"] == "CANCELED" and not last["cancel_requested"]:
                 return self._unprotected(entry, need, "The stop was cancelled outside APEX")
             if last["status"] == "EXPIRED" and not rth_open(dt.datetime.fromtimestamp(self._clock(), EASTERN)):
@@ -406,18 +450,136 @@ class OrderManager:
                     break
                 misses += 1
             if misses >= STOP_SEND_ATTEMPTS:
-                return self._unprotected(entry, need, f"The stop could not be sent: {last['note']}")
+                return self._force_exit(entry, book, f"The stop could not be sent: {last['note']}")
         stop = entry["stop_plan"]
         if not stop or stop <= 0:
-            return self._unprotected(entry, need, "The entry had no stop price")
+            return self._force_exit(entry, book, "The entry had no stop price")
         row = self._send_close(kind="STOP", parent_id=eid, key=key, action="SELL_CLOSE", quantity=need, held=held,
                                stop=osi_mod.round_down(stop))
         if row["status"] == "REJECTED":
-            self._unprotected(entry, need, f"E*TRADE refused the stop: {row['note']}")
+            if not report_refusal:
+                self._force_exit(entry, book, f"E*TRADE refused the stop: {row['note']}")
         elif row["status"] == "WORKING":
             self.store.update_order(eid, protection="STOP_WORKING" if need == held else "EXIT_WORKING")
             self.store.delete("prepared:" + eid)
         return None
+
+    def _expired(self, trade: Mapping[str, Any]) -> bool:
+        contracts = [osi_mod.parse(leg["osi"]) for leg in trade["legs"]]
+        if all(c is not None and c.expiration >= today_et(self._clock()) for c in contracts):
+            return False
+        self._forget(trade, "EXPIRED")
+        return True
+
+    def _forget(self, trade: Mapping[str, Any], label: str) -> None:
+        tid = trade["client_order_id"]
+        self.store.update_order(tid, closed=1, protection=label)
+        self.store.delete("prepared:" + tid)
+        self.store.delete("forced:" + tid)
+
+    def _finish(self, trade: Mapping[str, Any], kids: List[Dict[str, Any]]) -> None:
+        """Nothing is held any more: clear leftover orders, then close the record."""
+        live = [k for k in kids if k["status"] in LIVE]
+        for row in live:
+            if row["order_id"] and row["status"] == "WORKING":
+                self._request_cancel(row)
+        if trade["status"] in LIVE or live or not trade["filled_qty"]:
+            return
+        self._forget(trade, "FLAT")
+        last = next((k for k in reversed(kids) if k["filled_qty"]), None)
+        how = f"{last['kind'].lower()} filled at ${last['avg_price']}" if last else "closed outside APEX"
+        self._tell(f"closed:{trade['client_order_id']}", f"APEX: {self._trade_label(trade)} is closed ({how}).")
+
+    def _trade_label(self, trade: Mapping[str, Any]) -> str:
+        return " / ".join(self._label(leg["osi"]) for leg in trade["legs"])
+
+    @staticmethod
+    def _held_legs(trade: Mapping[str, Any], kids: List[Dict[str, Any]], book: Book) -> Dict[str, int]:
+        """Signed contracts of this trade still open, per leg (negative = short)."""
+        out: Dict[str, int] = {}
+        for leg in trade["legs"]:
+            key, sign = leg["osi"], 1 if leg["action"] == "BUY_OPEN" else -1
+            mine = leg.get("filled", 0) - sum(k["filled_qty"] for k in kids if k["osi"] == key)
+            shown = max(sign * book.net(key), sign * book.positions.get(key, 0))
+            out[key] = sign * max(0, min(mine, shown))
+        return out
+
+    def _deadline(self, trade: Mapping[str, Any]) -> Tuple[float, str]:
+        """(epoch when this position must be closed, why)."""
+        hold = _max_hold_seconds()
+        by_hold = (trade["filled_epoch"] or trade["created_epoch"]) + hold
+        minutes = _flat_by_minutes()
+        day = dt.datetime.fromtimestamp(self._clock(), EASTERN).replace(
+            hour=minutes // 60, minute=minutes % 60, second=0, microsecond=0)
+        if day.timestamp() < by_hold:
+            return day.timestamp(), f"The {minutes // 60}:{minutes % 60:02d} ET cutoff was reached"
+        return by_hold, f"The {hold / 60:g}-minute limit was reached"
+
+    def _watch_strategy(self, trade: Dict[str, Any], book: Book) -> None:
+        """A spread has no stop, but its legs must stay matched."""
+        if self._expired(trade):
+            return
+        tid, kids = trade["client_order_id"], self.store.children(trade["client_order_id"])
+        sizes = {abs(q) for q in self._held_legs(trade, kids, book).values()}
+        if sizes == {0}:
+            self._finish(trade, kids)
+        elif len(sizes) == 1:
+            if trade["protection"] != "DEFINED_RISK":
+                self.store.update_order(tid, protection="DEFINED_RISK")
+        elif trade["protection"] == "LEGS_UNEVEN":  # seen twice, so not a half-updated reading
+            self._force_exit(trade, book, "The legs of the spread do not match")
+        else:
+            self.store.update_order(tid, protection="LEGS_UNEVEN")
+
+    def _force_exit(self, trade: Mapping[str, Any], book: Book, reason: str) -> None:
+        """Close this trade now and keep at it, on every pass, until nothing is held."""
+        tid = trade["client_order_id"]
+        if trade["protection"] != "FORCED_EXIT":
+            self.store.update_order(tid, protection="FORCED_EXIT")
+            self.store.put("forced:" + tid, reason)
+            self.store.delete("prepared:" + tid)
+            self._tell(f"forced:{tid}", f"APEX: closing {self._trade_label(trade)} now. {reason}.")
+        if trade["status"] == "WORKING":
+            self._request_cancel(trade)  # no further fills while closing
+        kids = self.store.children(tid)
+        held = {k: q for k, q in self._held_legs(trade, kids, book).items() if q}
+        if not held:
+            self._finish(trade, kids)
+            return
+        if not rth_open(dt.datetime.fromtimestamp(self._clock(), EASTERN)):
+            self._tell(f"forced-closed-market:{tid}", f"APEX: the market is closed, so {self._trade_label(trade)} "
+                                                      "cannot be closed. Check Power E*TRADE.")
+            return
+        live = [k for k in kids if k["status"] in LIVE]
+        ledger = {r["order_id"]: r for r in self.store.live_orders() if r["order_id"]}
+        # Shorts first: selling the long side first would leave them uncovered.
+        shorts = {k: q for k, q in held.items() if q < 0}
+        for key, quantity in (shorts or held).items():
+            action = "BUY_CLOSE" if quantity < 0 else "SELL_CLOSE"
+            waiting = any(k["osi"] == key and k["status"] in UNRESOLVED for k in live)
+            for order in book.working_on(key):
+                if not any(leg["osi"] == key and leg["action"] == action for leg in order["legs"]):
+                    continue
+                waiting = True
+                row = ledger.get(order["order_id"])
+                if row and row["kind"] == "EXIT" and self._clock() - row["created_epoch"] < FLATTEN_REPRICE_SECONDS:
+                    continue
+                if row:
+                    self._request_cancel(row)
+                else:  # placed by hand; it reserves the contracts, so it has to go
+                    self._boundary().execute_cancel(adapter=self._adapter(), order_id=order["order_id"])
+            if waiting or any(k["osi"] == key and k["order_id"] not in {o["order_id"] for o in book.orders} for k in live):
+                continue
+            tries = [k for k in kids if k["kind"] == "EXIT" and k["osi"] == key]
+            if tries and tries[-1]["status"] in NEVER_OPENED:
+                self._tell(f"forced-refused:{tid}:{key}",
+                           f"APEX: E*TRADE refused the closing order for {self._label(key)}: {tries[-1]['note']}. "
+                           "APEX keeps trying. CLOSE IT IN POWER E*TRADE NOW.")
+                if self._clock() - tries[-1]["created_epoch"] < FLATTEN_REPRICE_SECONDS:
+                    continue
+            self._send_close(kind="EXIT", parent_id=tid, key=key, action=action, quantity=abs(quantity),
+                             held=abs(quantity),
+                             limit=self._closing_limit(key, action, extra=min(0.5, 0.05 * (len(tries) + 1))))
 
     def _unprotected(self, entry: Mapping[str, Any], quantity: int, reason: str) -> None:
         eid, key = entry["client_order_id"], entry["osi"]
@@ -437,7 +599,7 @@ class OrderManager:
 
     # ── background pass ───────────────────────────────────────────────────
     def pending(self) -> bool:
-        return bool(self.store.live_orders() or self.store.open_entries()
+        return bool(self.store.live_orders() or self._open_trades()
                     or (self.store.get("flatten") or {}).get("active"))
 
     def watching(self) -> bool:
@@ -453,7 +615,7 @@ class OrderManager:
             book, problem = self._read(adapter)
             if book is None:
                 self._read_failures += 1
-                if self._read_failures >= 3 and self.store.open_entries():
+                if self._read_failures >= 3 and any(t["filled_qty"] for t in self._open_trades()):
                     self._tell(f"read-failure:{today_et(self._clock())}",
                                f"APEX cannot read E*TRADE while a position is open ({problem}). "
                                "Check it in Power E*TRADE.")
@@ -463,9 +625,19 @@ class OrderManager:
             if (self.store.get("flatten") or {}).get("active"):
                 return {"ok": True, "flatten": self._flatten_step(book)}
             self._withdraw_stale_entries()
-            for entry in self.store.open_entries():
-                if entry["filled_qty"]:
-                    self._protect(entry, book)
+            for trade in self._open_trades():
+                if not trade["filled_qty"]:
+                    continue
+                due, why = self._deadline(trade)
+                if trade["protection"] == "FORCED_EXIT":
+                    if not self._expired(trade):
+                        self._force_exit(trade, book, "")
+                elif self._clock() >= due and not self._expired(trade):
+                    self._force_exit(trade, book, why)
+                elif trade["kind"] == "STRATEGY":
+                    self._watch_strategy(trade, book)
+                else:
+                    self._protect(trade, book)
             return {"ok": True}
 
     def _withdraw_stale_entries(self) -> None:
@@ -493,6 +665,11 @@ class OrderManager:
             if book is None:
                 return {"ok": False, "error": f"E*TRADE could not be read ({problem}). Close it in Power E*TRADE."}
             self._apply(book)
+            spread = next((s for s in self.store.open_strategies()
+                           if s["filled_qty"] and key in {leg["osi"] for leg in s["legs"]}), None)
+            if spread:  # one leg alone would leave the other uncovered
+                self._force_exit(spread, book, "You asked APEX to close it")
+                return {"ok": True, "status": "CLOSING", "message": "Closing every leg of this spread."}
             held, _ = book.held(key)
             if held <= 0:
                 return {"ok": False, "error": "E*TRADE shows no long position in this contract.", "held": held}
@@ -528,6 +705,8 @@ class OrderManager:
             entry = next((e for e in reversed(self.store.open_entries()) if e["osi"] == key and e["filled_qty"]), None)
             if entry is None:
                 return {"ok": False, "error": "APEX has no open position in this contract."}
+            if entry["protection"] == "FORCED_EXIT":
+                return {"ok": False, "error": "APEX is already closing this position."}
             old, new = entry["stop_plan"], osi_mod.round_down(float(new_stop))
             if new <= 0:
                 return {"ok": False, "error": "Stop must be above zero."}
@@ -552,16 +731,17 @@ class OrderManager:
                 if not confirmed or fresh is None:
                     return {"ok": False, "error": "The old stop could not be confirmed cancelled; no new stop was sent."}
                 book = fresh
-            for price in dict.fromkeys(p for p in (new, old) if p):
+            prices = list(dict.fromkeys(p for p in (new, old) if p))
+            for price in prices:
                 self.store.update_order(eid, stop_plan=price, protection="")
-                self._protect(self.store.order(eid), book, retry=True)
+                self._protect(self.store.order(eid), book, retry=True, report_refusal=price != prices[-1])
                 now = self.store.order(eid)
                 if now["protection"] in ("STOP_WORKING", "EXIT_WORKING"):
                     return {"ok": price == new, "stop": price, "protection": now["protection"],
                             **({} if price == new else {"error": f"New stop refused; ${price:.2f} was restored."})}
                 if any(k["status"] in UNRESOLVED for k in self.store.children(eid)):
                     break
-            return {"ok": False, "error": "The stop is not confirmed. See the alert on Trade Command.",
+            return {"ok": False, "error": "The stop is not confirmed. If E*TRADE refused it, APEX is closing the position.",
                     "protection": self.store.order(eid)["protection"]}
 
     def cancel(self, order_id: str) -> Dict[str, Any]:
@@ -637,7 +817,7 @@ class OrderManager:
 
     def _flatten_scope(self, book: Book) -> set:
         today = today_et(self._clock())
-        keys = {e["osi"] for e in self.store.open_entries()}
+        keys = {leg["osi"] for t in self._open_trades() for leg in t["legs"]}
         keys |= {leg["osi"] for r in self.store.orders("kind='STRATEGY' AND trade_date=?", (today,)) for leg in r["legs"]}
         for key in [*book.positions, *(leg["osi"] for o in book.orders for leg in o["legs"])]:
             contract = osi_mod.parse(key)
@@ -677,10 +857,9 @@ class OrderManager:
             if any(lagging for _, lagging in held.values()):
                 return {**state, "detail": "Waiting for E*TRADE positions to catch up."}
             self.store.put("flatten", {"active": False, "finished_epoch": self._clock()})
-            for entry in self.store.open_entries():
-                if entry["osi"] in scope:
-                    self.store.update_order(entry["client_order_id"], closed=1, protection="FLAT")
-                    self.store.delete("prepared:" + entry["client_order_id"])
+            for trade in self._open_trades():
+                if {leg["osi"] for leg in trade["legs"]} <= scope:
+                    self._forget(trade, "FLAT")
             started = (self.store.get("kill_switch") or {}).get("changed_at")
             self._tell(f"flat:{started}", "APEX: flat. E*TRADE shows zero contracts. The kill switch is still on.")
             return {**state, "status": "FLAT", "flat": True}
@@ -698,7 +877,7 @@ class OrderManager:
                 if self._clock() - tries[-1]["created_epoch"] < 10:
                     continue
             action = "BUY_CLOSE" if quantity < 0 else "SELL_CLOSE"
-            entry = next((e for e in reversed(self.store.open_entries()) if e["osi"] == key), None)
+            entry = next((t for t in reversed(self._open_trades()) if key in {leg["osi"] for leg in t["legs"]}), None)
             self._send_close(kind="FLATTEN", parent_id=entry["client_order_id"] if entry else None, key=key,
                              action=action, quantity=abs(quantity), held=abs(quantity),
                              limit=self._closing_limit(key, action, extra=min(0.5, 0.05 * (len(tries) + 1))))
@@ -707,13 +886,17 @@ class OrderManager:
     # ── views ─────────────────────────────────────────────────────────────
     def snapshot(self) -> Dict[str, Any]:
         """Stored state only; makes no broker call."""
-        rows = self.store.orders("trade_date=? OR closed=0 AND kind='ENTRY' AND filled_qty>0",
+        rows = self.store.orders("trade_date=? OR closed=0 AND kind IN ('ENTRY','STRATEGY') AND filled_qty>0",
                                  (today_et(self._clock()),))
         public = ("client_order_id", "parent_id", "kind", "osi", "action", "quantity", "price_type", "limit_price",
                   "stop_price", "stop_plan", "status", "order_id", "filled_qty", "avg_price", "protection", "closed",
-                  "note", "created_epoch")
+                  "note", "created_epoch", "filled_epoch")
         return {"kill_switch": kill_switch(), "flatten": self.store.get("flatten") or {"active": False},
-                "orders": [{**{k: r[k] for k in public}, "label": self._label(r["osi"])} for r in rows],
+                "orders": [{**{k: r[k] for k in public}, "label": self._trade_label(r),
+                            "close_key": r["legs"][0]["osi"] if r["legs"] else r["osi"],
+                            "close_by_epoch": self._deadline(r)[0] if r["kind"] in ("ENTRY", "STRATEGY")
+                            and r["filled_qty"] and not r["closed"] else None} for r in rows],
+                "forced": self.store.items("forced:"),
                 "unresolved": [r["client_order_id"] for r in rows if r["status"] in UNRESOLVED],
                 "prepared": list(self.store.items("prepared:").values())}
 
@@ -763,6 +946,9 @@ def _work() -> None:
                 if busy or (time.time() - last_look >= 60 and current.watching()):
                     last_look = time.time()
                     current.sync()
+            elif current is not None and any(t["filled_qty"] for t in current._open_trades()):
+                current._tell(f"trading-off:{today_et()}", "APEX: ETRADE_ENABLE_TRADING is off while a position is "
+                              "open, so APEX cannot protect or close it. Manage it in Power E*TRADE.")
         except Exception as exc:
             print(f"order worker error: {type(exc).__name__}: {exc}", flush=True)
         time.sleep(3.0 if busy else 5.0)

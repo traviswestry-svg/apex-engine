@@ -32,6 +32,9 @@ DECISION_DIRECTION_MISMATCH = "DECISION_DIRECTION_MISMATCH"
 CANONICAL_DECISION_STALE = "CANONICAL_DECISION_STALE"
 CANONICAL_DECISION_NO_TRADE = "CANONICAL_DECISION_NO_TRADE"
 
+# A decision stamped later than this ahead of our clock has no trustworthy age.
+MAX_CLOCK_SKEW_SECONDS = 5.0
+
 _ACTIVE = "ACTIVE"
 _DIRECTIONAL = ("BULLISH", "BEARISH")
 
@@ -169,8 +172,14 @@ def evaluate_open_risk(snapshot: Optional[Mapping[str, Any]], *, proposed_side: 
             "detail": "Canonical decision has no verifiable timestamp; treated as stale for opening risk.",
         })
     else:
-        age = max(0.0, float(now_epoch) - ts)
+        age = float(now_epoch) - ts
         res.age_seconds = round(age, 1)
+        if age < -MAX_CLOCK_SKEW_SECONDS:
+            res.allow = False
+            res.blockers.append({
+                "code": CANONICAL_DECISION_STALE,
+                "detail": f"Canonical decision is dated {-age:.0f}s in the future, so its age is unknown.",
+            })
         if age > float(max_age_seconds):
             res.allow = False
             res.blockers.append({

@@ -192,6 +192,9 @@ This reference is generated from the authoritative registry in `engine/configura
 | `TRADE_AUDIT_DIR` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `TRADE_NO_NEW_AFTER_ET` | APPLICATION | OPTIONAL | — | string | — | No | APEX runtime setting used by application components. | `<value>` |
 | `TRADINGVIEW_SECRET` | EXECUTION | DEPRECATED | — | string | — | Yes | Legacy TradingView secret; use TV_WEBHOOK_SECRET. | `[REDACTED_SECRET]` |
+| `TRADE_MAX_CONTRACTS` | RISK | OPTIONAL | 3 | number | — | No | Most contracts in one trade. | `3` |
+| `TRADE_FLAT_BY_ET` | RISK | OPTIONAL | 11:55 | string | — | No | Time (HH:MM ET) by which every APEX position is closed. | `11:55` |
+| `TRADE_MAX_HOLD_SEC` | RISK | OPTIONAL | 300 | number | — | No | Seconds after the first fill when APEX closes a position. | `300` |
 | `APEX_EXECUTION_SAFETY_DB` | DATABASE | OPTIONAL | /data/apex_execution_safety.db | string | — | No | SQLite file holding the kill switch, monitored position and order ledger. | `/data/apex_execution_safety.db` |
 | `TV_MAX_BAR_AGE_SECONDS` | RISK | OPTIONAL | 120 | number | — | No | Seconds after bar close during which a Pine entry alert is accepted. | `120` |
 | `FLOW_MAX_AGE_SECONDS` | RISK | OPTIONAL | 180 | number | — | No | Maximum options-flow age in seconds that may approve a side during RTH. | `180` |

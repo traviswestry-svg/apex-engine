@@ -14,8 +14,8 @@ class SupervisedPaperPreviewTests(unittest.TestCase):
         }
         self.candidate = {
             "ticker": "SPX", "decision_id": "d1", "contract": self.contract,
-            "quantity": 1, "bid": "14.80", "ask": "14.95",
-            "entry_limit": "14.95", "estimated_entry_fees": "0.65",
+            "quantity": 1, "bid": "9.80", "ask": "9.95",
+            "entry_limit": "9.95", "estimated_entry_fees": "0.65",
         }
 
     def review(self):
@@ -26,14 +26,14 @@ class SupervisedPaperPreviewTests(unittest.TestCase):
     def test_put_review_is_buy_to_open_and_never_authorizes_send(self):
         result = self.review()
         self.assertEqual(result["entry_review"]["action"], "BUY_TO_OPEN")
-        self.assertEqual(result["entry_review"]["estimated_entry_debit"], "1495.65")
+        self.assertEqual(result["entry_review"]["estimated_entry_debit"], "995.65")
         self.assertFalse(result["may_send_order"])
         self.assertFalse(result["operator_approval_recorded"])
         self.assertIn("BROKER_RECONCILIATION_OPERATIONAL", result["blockers"])
 
     def test_fees_push_limit_over_cap(self):
-        self.candidate["entry_limit"] = "15.00"
-        self.assertIn("ENTRY_DEBIT_EXCEEDS_1500", self.review()["blockers"])
+        self.candidate["entry_limit"] = "10.00"
+        self.assertIn("ENTRY_DEBIT_EXCEEDS_1000", self.review()["blockers"])
 
     def test_wrong_strike_and_quantity_block(self):
         self.contract["strike"] = 7320

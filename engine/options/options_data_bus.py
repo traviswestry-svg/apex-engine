@@ -30,6 +30,9 @@ def _i(v: Any) -> Optional[int]:
 
 
 
+MAX_CLOCK_SKEW_SECONDS = 5.0
+
+
 def _age_seconds(value: Any, *, now: Optional[dt.datetime] = None) -> Optional[float]:
     """Convert epoch/ISO quote timestamps to non-negative age in seconds.
 
@@ -57,7 +60,9 @@ def _age_seconds(value: Any, *, now: Optional[dt.datetime] = None) -> Optional[f
                 ts = raw / 1e3
             else:                      # seconds
                 ts = raw
-        return max(0.0, (ref - dt.datetime.fromtimestamp(ts, dt.timezone.utc)).total_seconds())
+        age = (ref - dt.datetime.fromtimestamp(ts, dt.timezone.utc)).total_seconds()
+        # A quote from the future has no known age. Calling it 0 made it look perfect.
+        return max(0.0, age) if age >= -MAX_CLOCK_SKEW_SECONDS else None
     except Exception:
         return None
 
@@ -139,13 +144,11 @@ def normalize_contract(raw: Dict[str, Any], *, symbol: str = "SPX",
                 or lq.get("last_updated") or lq.get("sip_timestamp")
                 or raw.get("quote_time") or raw.get("timeStamp") or raw.get("quoteTime"))
     quote_timestamp = _quote_timestamp_iso(event_ts)
-    q_age = pick("quote_age_seconds", "quoteAge")
-    if q_age is None:
-        lq = raw.get("last_quote") or {}
-        ts = (raw.get("last_updated") or raw.get("sip_timestamp")
-              or lq.get("last_updated") or lq.get("sip_timestamp")
-              or raw.get("quote_time") or raw.get("timeStamp") or raw.get("quoteTime"))
-        q_age = _age_seconds(ts, now=now)
+    # The quote's own time decides its age. An age worked out earlier is used only
+    # when the provider gave no time, because it does not grow while it waits.
+    q_age = _age_seconds(event_ts, now=now) if event_ts else pick("quote_age_seconds", "quoteAge")
+    if q_age is not None and q_age < 0:
+        q_age = None
 
     metrics = compute_quote_metrics(bid, ask, volume, oi, q_age)
     exp = str(raw.get("expiration") or raw.get("expiryDate") or raw.get("expiration_date") or "")

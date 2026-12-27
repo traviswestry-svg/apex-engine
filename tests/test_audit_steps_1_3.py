@@ -94,7 +94,12 @@ def test_unrelated_exit_does_not_clear_a_newer_entry(hook, exit_fields):
 @pytest.mark.parametrize("fields,error,status", [
     ({"action": "ENTER_CALL", "side": "PUT"}, "ACTION_SIDE_CONFLICT", 422),
     ({"action": "SELL_EVERYTHING", "side": "CALL"}, "UNKNOWN_ACTION", 422),
-    ({"side": "LONG"}, "SIDE_MUST_BE_CALL_OR_PUT", 422),
+    ({"action": "ENTER", "side": "LONG"}, "SIDE_MUST_BE_CALL_OR_PUT", 422),
+    ({"signal": "CALL"}, "ACTION_MISSING", 422),
+    ({"action": "ENTER_CALL", "side": "CALL", "bars_ago": None}, "BAR_TIME_MISSING", 422),
+    ({"action": "ENTER_CALL", "side": "CALL", "bars_ago": 40, "timeframe": "D"}, "TIMEFRAME_NOT_SUPPORTED", 422),
+    ({"action": "ENTER_CALL", "side": "CALL", "timeframe": "60"}, "TIMEFRAME_NOT_SUPPORTED", 422),
+    ({"action": "ENTER_CALL", "side": "CALL", "timeframe": ""}, "TIMEFRAME_NOT_SUPPORTED", 422),
     ({"action": "ENTER_CALL", "side": "CALL", "price": None}, "PRICE_MISSING_OR_INVALID", 422),
     ({"action": "ENTER_CALL", "side": "CALL", "bars_ago": 4}, "STALE_BAR", 409),
     ({"action": "ENTER_CALL", "side": "CALL", "bars_ago": -4}, "BAR_TIME_IN_FUTURE", 422),
@@ -103,19 +108,13 @@ def test_unrelated_exit_does_not_clear_a_newer_entry(hook, exit_fields):
 def test_bad_entries_are_refused_without_alert_or_score(hook, fields, error, status):
     response = hook(**fields)
     assert (response.status_code, response.get_json()["error"]) == (status, error)
+    assert hook.app.app.test_client().get("/api/tv_management_log").get_json()["rejected"][0]["reason"] == error
     assert not hook.sent and not scored_rows(hook.app)
 
 
-def test_legacy_script_without_action_still_enters(hook):
-    body = hook(signal="CALL").get_json()
-    assert "ACTION_MISSING_TREATED_AS_ENTRY" in body["warnings"]
-    assert len(hook.sent) == 1
-
-
-def test_alert_without_bar_time_is_accepted_once_and_flagged(hook):
-    first = hook(signal="CALL", bars_ago=None).get_json()
-    assert "BAR_TIME_MISSING_FRESHNESS_UNVERIFIED" in first["warnings"]
-    assert hook(signal="CALL", bars_ago=None).get_json()["duplicate"] is True
+def test_exit_without_bar_time_is_still_logged(hook):
+    first = hook(action="EXIT", side="CALL", bars_ago=None).get_json()
+    assert first["kind"] == "MANAGEMENT" and "BAR_TIME_MISSING_FRESHNESS_UNVERIFIED" in first["warnings"]
 
 
 def test_failed_processing_accepts_the_resend(hook, monkeypatch):

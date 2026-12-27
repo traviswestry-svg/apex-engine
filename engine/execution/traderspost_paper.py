@@ -101,6 +101,8 @@ def make_signal(request_data, clock=None):
         raise ValueError('invalid expiration') from None
     if exp < local.date():
         raise ValueError('expired contract')
+    if action == 'open' and exp != local.date():
+        raise ValueError('only contracts expiring today may be opened')
     strike = _positive_decimal(d.get('strike'), 'strike')
     premium = _positive_decimal(d.get('ask'), 'ask')
     bid = _positive_decimal(d.get('bid'), 'bid')
@@ -109,8 +111,8 @@ def make_signal(request_data, clock=None):
     qty = d.get('quantity')
     if type(qty) is not int or not 1 <= qty <= 3:
         raise ValueError('quantity must be 1–3 contracts')
-    if action == 'open' and premium * qty * 100 > 2000:
-        raise ValueError('initial debit exceeds $2,000')
+    if action == 'open' and premium * qty * 100 > 1000:
+        raise ValueError('initial debit exceeds $1,000')
     identifier = d.get('signal_id')
     if not isinstance(identifier, str) or not (8 <= len(identifier) <= 120) or not all(c.isalnum() or c in '-_.' for c in identifier):
         raise ValueError('stable unique signal_id required')
