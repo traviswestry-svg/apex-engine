@@ -14114,13 +14114,21 @@ try:
     # is completely unaffected — the trade routes simply won't be available.
     from engine.execution.trade_routes import register_trade_routes
 
+    from engine.options.spx_quote import SpxQuote as _SpxQuote
+    _SPX_QUOTE = _SpxQuote(
+        lambda *a, **k: safe_get_json(*a, **k),
+        lambda: get_intraday_bars_for_date("SPX", now_et().date().isoformat()))
+
     def _spx_spot_provider():
+        """SPX price for choosing which strikes to load. It may be an old one."""
         try:
             with STATE_LOCK:
                 lr = STATE.get("last_result") or {}
-            return (lr.get("market_state") or {}).get("price")
+            price = safe_float((lr.get("market_state") or {}).get("price"), 0.0)
         except Exception:
-            return None
+            price = 0.0
+        # The dashboard's result is empty after every worker restart.
+        return price if price > 0 else _SPX_QUOTE.get(minute_bars=False).get("price")
 
     def _spx_expected_path_provider():
         try:
@@ -14200,6 +14208,7 @@ try:
     register_trade_routes(
         app,
         spot_provider=_spx_spot_provider,
+        spot_quote_provider=_SPX_QUOTE.get,
         expected_path_provider=_spx_expected_path_provider,
         spx_candles_provider=_spx_candles_provider,
         polygon_chain_fetcher=_poly_chain_fetcher,

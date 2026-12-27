@@ -229,7 +229,8 @@ class OptionsDataBus:
                 payload_contracts = [c.to_dict() for c in contracts]
                 quality = evaluate_chain_quality(payload_contracts)
                 if not quality.get("gate_passed"):
-                    warnings.append("option chain quality gate did not pass")
+                    warnings.append("option chain quality gate did not pass: "
+                                    + " ".join(quality.get("gate_failures") or []))
                 return {"contracts": payload_contracts, "source": name,
                         "tried": tried, "warnings": warnings, "chain_quality": quality}
         return {"contracts": [], "source": None, "tried": tried,
@@ -239,7 +240,8 @@ class OptionsDataBus:
     def recommend_contracts(self, contracts: List[Dict[str, Any]], *, spot: float,
                             expected_path: Optional[float] = None, side: str = "CALL",
                             max_spread_pct: float = 12.0, min_volume: int = 25,
-                            n: int = 3, chain_quality: Optional[Dict[str, Any]] = None
+                            n: int = 3, chain_quality: Optional[Dict[str, Any]] = None,
+                            max_quote_age_seconds: float = 20.0
                             ) -> List[Dict[str, Any]]:
         """Pick near-the-money / slightly-OTM calls that pass liquidity screens.
         expected_path (a projected SPX level) nudges strike selection toward the move."""
@@ -265,6 +267,8 @@ class OptionsDataBus:
                 return False
             if (c.get("spread_pct") or 999) > max_spread_pct:
                 return False
+            if (c.get("quote_age_seconds") or 0) > max_quote_age_seconds:
+                return False        # an order on this quote would be refused
             if (c.get("volume") or 0) < min_volume:
                 return False
             # slightly OTM bias for calls: strike >= spot - 1 tick

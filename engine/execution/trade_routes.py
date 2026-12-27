@@ -32,6 +32,18 @@ from engine.execution import canonical_governance as _gov
 from engine.canonical_market_calendar import rth_open
 from zoneinfo import ZoneInfo
 
+# A recommendation needs an SPX price no older than this.
+MAX_SPOT_AGE_SECONDS = 60
+
+
+def _age_text(seconds: float) -> str:
+    if seconds < 120:
+        return f"{seconds:.0f} seconds"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f} minutes"
+    return f"{seconds / 3600:.0f} hours"
+
+
 def _server_spx_session() -> str:
     """Server-authoritative entry state. Fail closed on calendar errors."""
     try:
@@ -109,6 +121,7 @@ def register_trade_routes(
     polygon_chain_fetcher: Optional[Callable] = None,
     polygon_expirations_provider: Optional[Callable[[], Any]] = None,
     spot_provider: Optional[Callable[[], float]] = None,
+    spot_quote_provider: Optional[Callable[[], Dict[str, Any]]] = None,
     expected_path_provider: Optional[Callable[[], Optional[float]]] = None,
     spx_candles_provider: Optional[Callable[[int, int], Any]] = None,
     decision_provider: Optional[Callable[[], Any]] = None,
@@ -147,6 +160,15 @@ def register_trade_routes(
             return float(spot_provider()) if spot_provider else None
         except Exception:
             return None
+
+    def _spot_quote() -> Dict[str, Any]:
+        """The SPX price with its age. A price of unknown age is never called current."""
+        try:
+            if spot_quote_provider:
+                return dict(spot_quote_provider() or {})
+        except Exception:
+            return {}
+        return {"price": _spot(), "age_seconds": None}
 
     def _expected_path() -> Optional[float]:
         try:
@@ -390,12 +412,27 @@ def register_trade_routes(
         side = request.args.get("side", "CALL").upper()
         if not exp:
             return jsonify(envelope(False, errors=["expiration is required"]))
+        quote = _spot_quote()
+        spot, spot_age = quote.get("price"), quote.get("age_seconds")
         res = _bus().get_chain("SPX", exp, side)
-        spot = _spot()
-        recs = _bus().recommend_contracts(res.get("contracts", []), spot=spot or 0,
-                                          expected_path=_expected_path(), side=side)
-        return jsonify(envelope(True, {"recommended": recs, "spot": spot,
-                                       "source": res.get("source")}))
+        quality = res.get("chain_quality") or {}
+        reasons = list(quality.get("gate_failures") or [])
+        newest = quality.get("newest_quote_age_seconds")
+        if reasons and newest is not None and newest > 60:
+            reasons.append(f"The newest option quote is {_age_text(newest)} old.")
+        if not spot:
+            reasons.append("The current SPX price is unavailable.")
+        elif spot_age is None or spot_age > MAX_SPOT_AGE_SECONDS:
+            reasons.append("The SPX price is " + (f"{_age_text(spot_age)} old." if spot_age is not None
+                                                  else "from an unknown time."))
+        recs = [] if reasons else _bus().recommend_contracts(
+            res.get("contracts", []), spot=spot, expected_path=_expected_path(), side=side, chain_quality=quality)
+        if not recs and not reasons:
+            reasons.append("No contract near the SPX price has a fresh quote, a narrow enough spread and enough volume.")
+        return jsonify(envelope(True, {
+            "recommended": recs, "reasons": reasons, "spot": spot, "spot_age_seconds": spot_age,
+            "spot_source": quote.get("source"), "source": res.get("source"),
+        }, warnings=reasons))
 
     @app.route("/api/trade/spx/select-contract", methods=["POST"])
     def _spx_select():

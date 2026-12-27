@@ -9,7 +9,19 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Iterable, List, Optional
 
-CHAIN_QUALITY_VERSION = "1.2.0"
+CHAIN_QUALITY_VERSION = "1.3.0"
+# At least this share of the quotes that matter must be fresh, whatever the score.
+MIN_FRESH_QUOTE_PCT = 50.0
+
+
+def _near_the_money(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Contracts with a delta of 0.10 to 0.90; all of them when too few are known.
+
+    Far strikes can go minutes without a new quote in a live market, so their age
+    says nothing about whether the feed is live.
+    """
+    near = [r for r in rows if 0.10 <= abs(_f(r.get("delta")) or 0.0) <= 0.90]
+    return near if len(near) >= 3 else rows
 
 
 def _f(value: Any) -> Optional[float]:
@@ -37,6 +49,7 @@ def evaluate_chain_quality(
             "available": False, "version": CHAIN_QUALITY_VERSION, "score": 0.0,
             "score_confidence_pct": 0.0, "assessment_confidence": "NONE",
             "grade": "UNAVAILABLE", "gate_passed": False,
+            "gate_failures": ["No option contracts were returned."],
             "valid_contract_count": 0, "total_contract_count": 0,
             "fresh_quote_pct": None,
             "freshness_unavailable_reason": "No normalized option contracts were available.",
@@ -144,11 +157,23 @@ def evaluate_chain_quality(
     assessment_confidence = "HIGH" if score_confidence >= 95 else "LIMITED" if score_confidence >= 75 else "LOW"
     grade = "HIGH" if score >= 85 else "ACCEPTABLE" if score >= 70 else "DEGRADED" if score >= 50 else "LOW"
 
-    # A high renormalized score cannot pass if freshness is wholly unmeasurable.
-    gate_passed = (
-        score >= 70 and score_confidence >= 90 and crossed == 0
-        and quote_coverage >= 0.70 and locked < valid_count
-    )
+    near_ages = [a for a in (_f(r.get("quote_age_seconds")) for r in _near_the_money(usable)) if a is not None]
+    near_fresh = (100.0 * sum(a <= max_quote_age_seconds for a in near_ages) / len(near_ages)) if near_ages else None
+    ages = [a for a in (_f(r.get("quote_age_seconds")) for r in usable) if a is not None]
+
+    # Each requirement stands alone, so strong scores cannot hide a failed one.
+    failures: List[str] = []
+    if near_fresh is None:
+        failures.append("Quote age is unknown.")
+    elif near_fresh < MIN_FRESH_QUOTE_PCT:
+        failures.append(f"Quotes are stale: {near_fresh:.0f}% of those near the money are under "
+                        f"{max_quote_age_seconds:g} seconds old.")
+    if crossed: failures.append(f"{crossed} quote(s) have a bid above the ask.")
+    if quote_coverage < 0.70: failures.append("Too few contracts have a usable bid and ask.")
+    if locked >= valid_count: failures.append("No contract has an ask above its bid.")
+    if score_confidence < 90 and near_fresh is not None: failures.append("Too little of the chain could be checked.")
+    if score < 70: failures.append(f"The chain scored {score:g}; it needs 70.")
+    gate_passed = not failures
 
     warnings: List[str] = []
     if crossed: warnings.append(f"{crossed} crossed quote(s) excluded.")
@@ -172,6 +197,9 @@ def evaluate_chain_quality(
         "quote_coverage_pct": round(quote_coverage * 100, 1),
         "timestamp_coverage_pct": round(timestamp_coverage * 100, 1),
         "fresh_quote_pct": None if freshness_rate is None else round(freshness_rate * 100, 1),
+        "near_money_fresh_quote_pct": None if near_fresh is None else round(near_fresh, 1),
+        "newest_quote_age_seconds": min(ages) if ages else None,
+        "gate_failures": failures,
         "freshness_unavailable_reason": (
             "No usable contract included quote_age_seconds or a parseable source timestamp."
             if freshness_rate is None else None
@@ -187,7 +215,7 @@ def evaluate_chain_quality(
         "measurable_components": list(measured.keys()),
         "unmeasurable_components": [k for k, (_, v) in components.items() if v is None],
         "thresholds": {"max_quote_age_seconds": max_quote_age_seconds,
-                       "max_spread_pct": max_spread_pct, "minimum_gate_score": 70.0,
+                       "max_spread_pct": max_spread_pct, "minimum_gate_score": 70.0, "minimum_fresh_quote_pct": MIN_FRESH_QUOTE_PCT,
                        "minimum_score_confidence_pct": 90.0},
         "warnings": warnings,
     }
