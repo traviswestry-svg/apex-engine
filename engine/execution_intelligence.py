@@ -235,11 +235,30 @@ def _delta_acceleration(
 # MODULE 6 — Auction Acceptance Score
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _trade_direction(decision_state: Any, flow_bias: Any) -> str:
+    """Which way the trade being scored goes; the flow's direction if none is chosen."""
+    state, bias = str(decision_state or "").upper(), str(flow_bias or "").upper()
+    if "CALL" in state or "PUT" in state:
+        return "BULLISH" if "CALL" in state else "BEARISH"
+    return {"CALL": "BULLISH", "BUYING": "BULLISH", "PUT": "BEARISH", "SELLING": "BEARISH"}.get(
+        bias, bias if bias in ("BULLISH", "BEARISH") else "UNKNOWN")
+
+
+def _poc_alignment(poc_migration: Any, direction: str) -> str:
+    moving = {"RISING": "BULLISH", "FALLING": "BEARISH"}.get(str(poc_migration or "").upper())
+    if moving is None:
+        return "NOT_MOVING"
+    if direction not in ("BULLISH", "BEARISH"):
+        return "NO_TRADE_DIRECTION"
+    return "SUPPORTS" if moving == direction else "OPPOSES"
+
+
 def _auction_acceptance(
     auction_intel: Dict[str, Any],
     market_state:  Dict[str, Any],
+    direction:     str = "UNKNOWN",
 ) -> Dict[str, Any]:
-    """Score the quality of auction acceptance for execution timing."""
+    """Score the quality of auction acceptance for a trade in ``direction``."""
     ai_acc  = (auction_intel.get("acceptance") or {}) if isinstance(auction_intel, dict) else {}
     ai_poc  = (auction_intel.get("poc_migration") or {}) if isinstance(auction_intel, dict) else {}
     ai_st   = (auction_intel.get("auction_state") or {}) if isinstance(auction_intel, dict) else {}
@@ -249,10 +268,18 @@ def _auction_acceptance(
     would_trade = ai_st.get("would_trade", False)
     pva        = market_state.get("price_vs_va") or ""
 
+    alignment = _poc_alignment(poc_mig, direction)
+
     score = 50.0
-    if acc_status == "ACCEPTING" and poc_mig in ("RISING", "FALLING"):
+    if acc_status == "ACCEPTING" and alignment == "SUPPORTS":
         score = 82
         note  = f"Auction accepting with POC migration confirmed — high-quality entry environment."
+    elif acc_status == "ACCEPTING" and alignment == "OPPOSES":
+        score = 45
+        note  = f"POC is {poc_mig.lower()}, against a {direction.lower()} trade — the evidence conflicts."
+    elif acc_status == "ACCEPTING" and alignment == "NO_TRADE_DIRECTION":
+        score = 68
+        note  = f"Acceptance confirmed and POC is {poc_mig.lower()}, but there is no trade direction to compare it with."
     elif acc_status == "ACCEPTING":
         score = 68
         note  = f"Acceptance confirmed but POC not yet migrating — wait for POC follow-through."
@@ -266,12 +293,13 @@ def _auction_acceptance(
         score = 45
         note  = "Auction state unclear."
 
-    if would_trade:
+    if would_trade and alignment != "OPPOSES":
         score = min(score + 10, 100)
-    if pva in ("ABOVE_VAH", "BELOW_VAL") and poc_mig in ("RISING", "FALLING"):
+    if alignment == "SUPPORTS" and pva == ("ABOVE_VAH" if direction == "BULLISH" else "BELOW_VAL"):
         score = min(score + 8, 100)  # breakout with POC following = higher quality
 
-    return {"score": round(score, 1), "acceptance": acc_status, "poc_migration": poc_mig, "note": note}
+    return {"score": round(score, 1), "acceptance": acc_status, "poc_migration": poc_mig,
+            "poc_alignment": alignment, "direction": direction, "note": note}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -458,7 +486,7 @@ def build_execution_intelligence(
     m3_absorb   = _liquidity_absorption(net_prem, price_chg)
     m4_exhaust  = _exhaustion_detection(sweep_count, 0.0, price_chg, flow_bias)
     m5_delta    = _delta_acceleration(delta_score_history or [50.0])
-    m6_auction  = _auction_acceptance(ai, ms)
+    m6_auction  = _auction_acceptance(ai, ms, _trade_direction(ii.get("decision_state"), flow_bias))
     m7_wall     = _gamma_wall_interaction(price, call_wall, put_wall, zero_gamma, gex_score)
 
     residual_direction = "BULLISH" if flow_bias.upper() in ("BULLISH", "CALL", "BUYING") else "BEARISH" if flow_bias.upper() in ("BEARISH", "PUT", "SELLING") else "UNKNOWN"
@@ -577,10 +605,13 @@ def _build_why_bullets(
 
     # POC migration
     poc_mig = ms.get("poc_migration") or "STABLE"
+    alignment = _poc_alignment(poc_mig, _trade_direction(ii.get("decision_state"), fs.get("bias") or ms.get("flow_bias")))
     _bullet(
         f"POC {poc_mig.lower()}",
-        poc_mig in ("RISING", "FALLING"),
-        f"Point of Control migrating {poc_mig.lower()} — {'confirms institutional acceptance' if poc_mig != 'STABLE' else 'not yet confirming direction'}"
+        alignment == "SUPPORTS",
+        f"Point of Control {poc_mig.lower()} — " + {
+            "SUPPORTS": "confirms the trade direction", "OPPOSES": "moving against the trade direction",
+        }.get(alignment, "not yet confirming direction")
     )
 
     # Flow

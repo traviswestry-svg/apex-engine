@@ -224,6 +224,7 @@ def test_canonical_grader_horizon_is_independently_verified(tmp_path):
              6500.0, 65.0, 1, json.dumps({"observational_only": True}), "PENDING"),
         )
         conn.execute("INSERT INTO price_samples(ticker,observed_at,price) VALUES(?,?,?)", ("SPX", "2026-08-31T13:31:00+00:00", 6498.0))
+        conn.execute("INSERT INTO price_samples(ticker,observed_at,price) VALUES(?,?,?)", ("SPX", "2026-08-31T13:33:00+00:00", 6497.0))
         conn.execute("INSERT INTO price_samples(ticker,observed_at,price) VALUES(?,?,?)", ("SPX", "2026-08-31T13:35:00+00:00", 6495.0))
         conn.execute("INSERT INTO price_samples(ticker,observed_at,price) VALUES(?,?,?)", ("SPX", "2026-08-31T13:40:00+00:00", 6480.0))
     run_grader(evidence_db, horizon_seconds=300)

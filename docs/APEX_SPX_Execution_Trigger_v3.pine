@@ -118,8 +118,10 @@ candleRange = high - low
 candleOK = atrValue > 0 and candleRange <= atrValue * maxCandleATR
 
 // 15-minute higher-timeframe confirmation
-htfFast = request.security(syminfo.tickerid, "15", ta.ema(close, fastLen))
-htfSlow = request.security(syminfo.tickerid, "15", ta.ema(close, slowLen))
+// The last CLOSED 15-minute bar. The forming one changes until it closes, so live
+// signals would differ from the ones the chart shows afterwards.
+htfFast = request.security(syminfo.tickerid, "15", ta.ema(close, fastLen)[1], lookahead=barmerge.lookahead_on)
+htfSlow = request.security(syminfo.tickerid, "15", ta.ema(close, slowLen)[1], lookahead=barmerge.lookahead_on)
 htfBull = htfFast > htfSlow
 htfBear = htfFast < htfSlow
 

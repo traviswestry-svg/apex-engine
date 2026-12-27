@@ -6,16 +6,17 @@ and 120s horizons have elapsed.
 """
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from .flow_authenticity import assess_cluster_authenticity
 
 EASTERN = ZoneInfo("America/New_York")
-CONFIRMATION_VERSION = "9.4.1_LIVE_FLOW_CONFIRMATION"
+CONFIRMATION_VERSION = "9.5.0_LIVE_FLOW_CONFIRMATION"
 
 
 def _f(v: Any) -> Optional[float]:
@@ -102,40 +103,64 @@ def _same_direction(change: Optional[float], direction: str, *, threshold: float
     return None
 
 
+# A price can stand for a moment only if it was seen close to it.
+_BASELINE_TOLERANCE_S = 20
+_HORIZON_TOLERANCE_S = 30
+_MAX_SNAPSHOTS = 2000
+_MAX_RECORDS = 5000
+
+
 @dataclass
 class _Record:
-    cluster: Dict[str, Any]
+    """One campaign of prints. Its cluster id changes with every new print, so it is
+    followed through shared prints, from the end of the cluster as first seen."""
+
+    end: Optional[int]
+    ticker: Any
+    expiration: Any
+    direction: Any
+    members: Set[str]
+    prints: int
     baseline: Dict[str, Any]
-    baseline_signed_delta: Optional[float]
-    observations: List[Dict[str, Any]] = field(default_factory=list)
+    # Later prints of the same ticker and expiration: event id -> (time, signed delta).
+    later: Dict[str, Tuple[int, Optional[float]]] = field(default_factory=dict)
+    tape_seen_to: int = -1
 
 
 class FlowConfirmationTracker:
     """Thread-safe in-memory tracker; safe for repeated dashboard polling."""
 
     def __init__(self) -> None:
-        self._records: Dict[str, _Record] = {}
         self._lock = threading.RLock()
+        self._reset(None)
+
+    def _reset(self, day: Optional[str]) -> None:
+        self._day = day
+        self._records: List[_Record] = []
+        self._by_event: Dict[str, _Record] = {}
+        self._snapshots: List[Dict[str, Any]] = []
 
     def observe(self, clusters: List[Dict[str, Any]], events_by_id: Dict[str, Dict[str, Any]],
                 snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         with self._lock:
+            # Print times carry no date, so nothing may survive into the next session.
+            day = str(snapshot.get("observed_at") or "")[:10]
+            if day != self._day or len(self._records) > _MAX_RECORDS:
+                self._reset(day)
+            self._snapshots.append(dict(snapshot))
+            self._snapshots.sort(key=lambda s: s.get("observed_at_et_seconds") or 0)
+            del self._snapshots[:-_MAX_SNAPSHOTS]
+            now = snapshot.get("observed_at_et_seconds") or 0
+            tape = self._index(events_by_id)
             for original in clusters:
                 cl = dict(original)
-                cid = str(cl.get("cluster_id") or "")
-                if not cid:
+                if not cl.get("cluster_id"):
                     out.append(cl)
                     continue
-                members = [events_by_id[e] for e in cl.get("member_event_ids", []) if e in events_by_id]
-                current_delta = signed_delta_total(members)
-                rec = self._records.get(cid)
-                if rec is None:
-                    rec = _Record(dict(cl), dict(snapshot), current_delta)
-                    self._records[cid] = rec
-                rec.observations.append(dict(snapshot, signed_delta=current_delta))
-                rec.observations = rec.observations[-20:]
-                confirmation, metrics = self._evaluate(rec, cl)
+                rec = self._record_for(cl, snapshot)
+                self._collect(rec, tape, events_by_id)
+                confirmation, metrics = self._evaluate(rec, now)
                 cl["post_cluster_confirmation"] = metrics
                 cl["flow_authenticity"] = assess_cluster_authenticity(cl, confirmation=confirmation)
                 cl["directional_confidence_adjusted"] = round(
@@ -143,52 +168,106 @@ class FlowConfirmationTracker:
                 out.append(cl)
         return out
 
-    def _evaluate(self, rec: _Record, cl: Dict[str, Any]) -> tuple[Dict[str, Optional[bool]], Dict[str, Any]]:
-        end = _secs(cl.get("end_time"))
+    def _record_for(self, cl: Dict[str, Any], snapshot: Dict[str, Any]) -> _Record:
+        members = {str(e) for e in cl.get("member_event_ids") or []}
         direction = cl.get("directional_interpretation")
-        base = rec.baseline
-        observations = rec.observations
+        known = {id(r): r for r in (self._by_event.get(e) for e in members)
+                 if r is not None and r.direction == direction}
+        prints = int(cl.get("number_of_prints") or len(members))
+        # Two campaigns can merge; the earlier one is the one being confirmed.
+        rec = min(known.values(), key=lambda r: r.end if r.end is not None else -1, default=None)
+        if rec is None or (rec.prints < 2 <= prints):
+            # New, or a single print that has only now become a cluster.
+            rec = _Record(_secs(cl.get("end_time")), cl.get("ticker"), cl.get("expiration") or None,
+                          direction, set(members), prints, dict(snapshot))
+            self._records.append(rec)
+        rec.members |= members
+        for e in members:
+            self._by_event[e] = rec
+        return rec
 
-        def at_horizon(seconds: int) -> Optional[Dict[str, Any]]:
-            if end is None:
+    @staticmethod
+    def _index(events_by_id: Dict[str, Dict[str, Any]]) -> Dict[Any, List[Tuple[int, str]]]:
+        """Prints in time order by (ticker, expiration), and the last time by ticker."""
+        tape: Dict[Any, Any] = {}
+        for eid, ev in events_by_id.items():
+            facts = ev.get("observable_facts") or {}
+            at, ticker = _secs(facts.get("time_et")), facts.get("ticker")
+            if at is None:
+                continue
+            tape.setdefault((ticker, facts.get("expiration") or None), []).append((at, eid))
+            tape[ticker] = max(tape.get(ticker, -1), at)
+        for key, rows in tape.items():
+            if isinstance(rows, list):
+                rows.sort()
+        return tape
+
+    @staticmethod
+    def _collect(rec: _Record, tape: Dict[Any, Any], events_by_id: Dict[str, Dict[str, Any]]) -> None:
+        if rec.end is None:
+            return
+        rec.tape_seen_to = max(rec.tape_seen_to, tape.get(rec.ticker, -1))
+        rows = tape.get((rec.ticker, rec.expiration)) or []
+        for at, eid in rows[bisect.bisect_left(rows, (rec.end + 1, "")):]:
+            if at > rec.end + 120:
+                break
+            rec.later[eid] = (at, signed_delta_total([events_by_id[eid]]))
+
+    @staticmethod
+    def _persistence(rec: _Record, now: int, seconds: int) -> Tuple[Optional[bool], Optional[float]]:
+        """Did the prints that followed keep pushing in the cluster's direction?"""
+        if rec.end is None or now < rec.end + seconds:
+            return None, None
+        window = [delta for at, delta in rec.later.values() if at <= rec.end + seconds]
+        measured = [d for d in window if d is not None]
+        if measured:
+            net = round(sum(measured), 4)
+            return _same_direction(net, rec.direction), net
+        if not window and rec.tape_seen_to > rec.end + seconds:
+            return _same_direction(0.0, rec.direction), 0.0     # the tape moved on without it
+        return None, None
+
+    def _snapshot_at(self, at: Optional[int], before: int, after: int) -> Optional[Dict[str, Any]]:
+        if at is None:
+            return None
+        near = [s for s in self._snapshots if at - before <= (s.get("observed_at_et_seconds") or 0) <= at + after]
+        return min(near, key=lambda s: abs(s["observed_at_et_seconds"] - at)) if near else None
+
+    def _evaluate(self, rec: _Record, now: int) -> tuple[Dict[str, Optional[bool]], Dict[str, Any]]:
+        direction = rec.direction
+        base = self._snapshot_at(rec.end, _BASELINE_TOLERANCE_S, _BASELINE_TOLERANCE_S) or {}
+        o30, o120 = (self._snapshot_at(None if rec.end is None else rec.end + h, 0, _HORIZON_TOLERANCE_S)
+                     for h in (30, 120))
+
+        def change(later: Optional[Dict[str, Any]], key: str) -> Optional[float]:
+            if not later or later.get(key) is None or base.get(key) is None:
                 return None
-            eligible = [o for o in observations if (o.get("observed_at_et_seconds") or 0) - end >= seconds]
-            return eligible[0] if eligible else None
+            return later[key] - base[key]
 
-        o30, o120 = at_horizon(30), at_horizon(120)
-        spx30 = None if not o30 or base.get("spx_price") is None or o30.get("spx_price") is None else o30["spx_price"] - base["spx_price"]
-        spx120 = None if not o120 or base.get("spx_price") is None or o120.get("spx_price") is None else o120["spx_price"] - base["spx_price"]
-        es120 = None if not o120 or base.get("es_price") is None or o120.get("es_price") is None else o120["es_price"] - base["es_price"]
-
-        d30 = None if not o30 else o30.get("signed_delta")
-        d120 = None if not o120 else o120.get("signed_delta")
-        base_d = rec.baseline_signed_delta
-        flow30 = None if base_d is None or d30 is None else _same_direction(d30 - base_d, direction)
-        flow120 = None if base_d is None or d120 is None else _same_direction(d120 - base_d, direction)
-
-        liq_resp = None
-        if o120 and base.get("liquidity_score") is not None and o120.get("liquidity_score") is not None:
-            # Confirmation means liquidity did not deteriorate by more than 15 points.
-            liq_resp = (o120["liquidity_score"] - base["liquidity_score"]) >= -15.0
+        spx30, spx120, es120 = change(o30, "spx_price"), change(o120, "spx_price"), change(o120, "es_price")
+        flow30, d30 = self._persistence(rec, now, 30)
+        flow120, d120 = self._persistence(rec, now, 120)
+        liquidity = change(o120, "liquidity_score")
 
         confirmation = {
             "flow_persistence_30s": flow30,
             "flow_persistence_2m": flow120,
             "price_response_after_cluster": _same_direction(spx120 if spx120 is not None else spx30, direction),
             "es_confirmation": _same_direction(es120, direction),
-            "liquidity_response": liq_resp,
+            # Confirmation means liquidity did not deteriorate by more than 15 points.
+            "liquidity_response": None if liquidity is None else liquidity >= -15.0,
         }
         return confirmation, {
             "version": CONFIRMATION_VERSION,
-            "baseline": base,
+            "baseline": base or rec.baseline,
+            "baseline_price_available": bool(base),
             "horizon_30s_observed": o30 is not None,
             "horizon_2m_observed": o120 is not None,
             "spx_change_30s": None if spx30 is None else round(spx30, 4),
             "spx_change_2m": None if spx120 is None else round(spx120, 4),
             "es_change_2m": None if es120 is None else round(es120, 4),
-            "signed_delta_baseline": base_d,
-            "signed_delta_30s": d30,
-            "signed_delta_2m": d120,
+            "new_signed_delta_30s": d30,
+            "new_signed_delta_2m": d120,
             "liquidity_baseline": base.get("liquidity_score"),
             "liquidity_2m": None if not o120 else o120.get("liquidity_score"),
             "confirmation": confirmation,

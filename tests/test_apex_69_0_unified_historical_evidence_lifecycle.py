@@ -50,12 +50,13 @@ def test_price_sampling_and_automatic_grading_close_lifecycle(tmp_path, monkeypa
     observed = now - dt.timedelta(minutes=6)
     H.capture_decision(_result(observed.isoformat()), session_state="MARKET_OPEN", path=db)
     H.sample_price("SPX", 6701.0, observed_at=(observed + dt.timedelta(minutes=1)).isoformat(), path=db)
+    H.sample_price("SPX", 6702.0, observed_at=(observed + dt.timedelta(minutes=3)).isoformat(), path=db)
     H.sample_price("SPX", 6705.0, observed_at=(observed + dt.timedelta(minutes=5)).isoformat(), path=db)
     out = H.grade(path=db)
     assert out["graded"] == 1
     r = readiness(db)
     assert r["graded_outcomes"] == 1
-    assert r["price_samples"] == 2
+    assert r["price_samples"] == 3
 
 
 def test_abstention_is_captured_but_not_calibration_eligible(tmp_path, monkeypatch):

@@ -17,6 +17,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
+from .auction import poc_direction
+
 
 # ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -168,8 +170,14 @@ def build_poc_migration(
     vah: float = 0.0,
     val: float = 0.0,
     minutes_elapsed: int = 0,                 # minutes since market open
+    prior_levels:  Optional[Dict[str, Any]] = None,
+    latest_levels: Optional[Dict[str, Any]] = None,
+    tick_size: Any = None,
 ) -> Dict[str, Any]:
-    """Institutional POC Migration — velocity, acceleration, and narrative."""
+    """Institutional POC Migration — velocity, acceleration, and narrative.
+
+    Direction follows auction.poc_direction, so every panel agrees.
+    """
     if current_poc <= 0 or prior_poc <= 0:
         return {
             "available": False,
@@ -181,12 +189,9 @@ def build_poc_migration(
     abs_d   = abs(delta)
 
     # Direction
-    if abs_d < 0.5:
+    direction = poc_direction(prior_levels or {"poc": prior_poc}, latest_levels or {"poc": current_poc}, tick_size)
+    if direction == "STABLE":
         direction = "FLAT"
-    elif delta > 0:
-        direction = "RISING"
-    else:
-        direction = "FALLING"
 
     # Velocity (points per update — proxy for speed)
     velocity = abs_d  # raw pts per update
@@ -249,7 +254,8 @@ def build_poc_migration(
         bias = "BEARISH"
     else:
         base = (
-            f"POC is flat at {_fmt(current_poc)}. "
+            f"POC is flat at {_fmt(current_poc)}"
+            f"{f' (a {_fmt(abs_d)} point shift inside the value area)' if abs_d else ''}. "
             f"The auction is balanced — no institutional commitment to either direction. "
             f"Expect range-bound activity until a catalyst creates directional acceptance."
         )
@@ -413,7 +419,7 @@ def classify_auction_state(
         )
         confidence = 55 + (20 if flow_bear else 0) + (5 if gamma_pos else 0)
 
-    elif inside_value and abs(poc_delta) < 1.0:
+    elif inside_value and poc_migration not in ("RISING", "FALLING"):
         if value_width < 8.0:
             state = "VALUE_COMPRESSION"
             participant = "BALANCED"
@@ -925,6 +931,8 @@ def build_auction_intelligence(
     poc_mig = build_poc_migration(
         current_poc=latest_poc, prior_poc=prior_poc, earlier_poc=earlier_poc,
         current_price=current_price, vah=vah, val=val_, minutes_elapsed=minutes_open,
+        prior_levels=prior_levels, latest_levels=(latest_profile or {}).get("levels") or levels,
+        tick_size=current_profile.get("tick_size"),
     )
 
     # 3. Auction State (full classification)
