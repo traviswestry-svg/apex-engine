@@ -45,7 +45,27 @@ def _move(source: Path, target: Path) -> None:
             os.replace(part, str(target) + suffix)
 
 
+def _place_salvaged(root: Path) -> None:
+    """Put in the database that scripts/salvage_tracking_20261229.py rebuilt and checked."""
+    salvaged, live = root / "apex_tracking.db.salvaged-20261229", root / "apex_tracking.db"
+    if not salvaged.exists():
+        return
+    with open(root / (RESULT_FILE + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not salvaged.exists():
+            return                      # the other process did it while this one waited
+        if live.exists():
+            kept, number = root / "apex_tracking.db.replaced-20261229.bak", 1
+            while kept.exists():
+                number += 1
+                kept = root / f"apex_tracking.db.replaced-20261229-{number}.bak"
+            _move(live, kept)
+        _move(salvaged, live)
+        _log("apex_tracking.db: salvaged history is in place")
+
+
 def restore(root: Path) -> dict[str, str]:
+    _place_salvaged(root)
     copies: dict[str, list[Path]] = {}
     for path in root.glob("*.db.corrupt-20261229*.bak"):
         match = ASIDE.match(path.name)
