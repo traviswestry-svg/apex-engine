@@ -58,6 +58,31 @@ def _strategy(bias: str, regime: str, confidence: float, probability: Dict[str, 
             "advisory_only": True, "requires_option_chain_validation": True}
 
 
+def _live_dealer(last: Dict[str, Any], shown: Dict[str, Any]) -> Dict[str, Any]:
+    """Fill the display component from the live dealer engine, which names its fields differently."""
+    live, ms = last.get("dealer_positioning") or {}, last.get("market_state") or {}
+    if shown.get("available") or not live.get("available"):
+        return shown
+    delta = live.get("delta") or {}
+    bias = {"BUYING": "BULLISH", "SELLING": "BEARISH"}.get(str(delta.get("bias") or "").upper(), "NEUTRAL")
+    regime = str(live.get("dealer_regime") or "")
+    return {**shown, "available": True, "state": "READY", "bias": bias,
+            "pressure_score": _f(delta.get("score")) if bias != "NEUTRAL" else 0.0,
+            "gamma_regime": "POSITIVE_GAMMA" if "POSITIVE" in regime else "NEGATIVE_GAMMA" if "NEGATIVE" in regime else "UNKNOWN",
+            "call_wall": ms.get("call_wall"), "put_wall": ms.get("put_wall"), "zero_gamma": ms.get("zero_gamma"),
+            "gamma_flip": ms.get("zero_gamma"), "warnings": []}
+
+
+def _live_flow(last: Dict[str, Any], shown: Dict[str, Any]) -> Dict[str, Any]:
+    live, ms = last.get("flow_intelligence_2") or {}, last.get("market_state") or {}
+    if shown.get("available") or not live.get("available"):
+        return shown
+    bias = _dir(ms.get("flow_bias") or live.get("flow_bias"))
+    score = _f(live.get("flow_conviction"))
+    return {**shown, "available": True, "state": "READY", "bias": bias, "warnings": [],
+            "net_flow_score": score if bias == "BULLISH" else -score if bias == "BEARISH" else 0.0}
+
+
 def build_institutional_decision(last: Dict[str, Any], history: Any = None) -> Dict[str, Any]:
     """Legacy APEX 20.0 compatibility adapter over the canonical v3 decision.
 
@@ -67,19 +92,16 @@ def build_institutional_decision(last: Dict[str, Any], history: Any = None) -> D
     """
     last = last if isinstance(last, dict) else {}
     dealer = build_dealer_positioning(last)
-    flow = build_options_flow_intelligence(last)
+    dealer, flow = _live_dealer(last, dealer), _live_flow(last, build_options_flow_intelligence(last))
     structure = build_institutional_market_structure(last)
     probability = build_probability_engine(last, dealer, flow, structure)
     learning = build_adaptive_learning_v2(last, history)
+    warming = not (last.get("market_state") or {})
 
-    adapted = dict(last)
-    adapted["dealer_positioning"] = dealer
-    adapted["flow_intelligence_2"] = flow
-    adapted["institutional_market_structure"] = structure
-    # Preserve an already-normalized institutional intelligence object when the
-    # caller supplied it; do not manufacture one from the legacy components.
+    # The decision is made from the live result itself. The components above are for
+    # display; feeding them back in once replaced live flow and dealer data with blanks.
     canonical = build_canonical_institutional_decision(
-        adapted, session_state=(last.get("session") or (last.get("market_state") or {}).get("session_state"))
+        last, session_state=(last.get("session") or (last.get("market_state") or {}).get("session_state"))
     )
     consensus = canonical.get("consensus") or {}
     conviction = canonical.get("conviction") or {}
@@ -94,7 +116,9 @@ def build_institutional_decision(last: Dict[str, Any], history: Any = None) -> D
     if not fresh and "STALE_DATA" not in blockers: blockers.append("STALE_DATA")
     if canonical.get("fail_closed") and "CANONICAL_FAIL_CLOSED" not in blockers: blockers.append("CANONICAL_FAIL_CLOSED")
     execution_eligible = bool(canonical.get("actionable") and fresh and not blockers)
-    decision = "TRADE_CANDIDATE" if execution_eligible else "WATCH" if fresh and bias in {"BULLISH", "BEARISH"} else "STAND_DOWN"
+    for reason in canonical.get("actionability_blockers") or []:
+        if reason not in blockers: blockers.append(reason)
+    decision = "WARMING_UP" if warming else "TRADE_CANDIDATE" if execution_eligible else "WATCH" if fresh and bias in {"BULLISH", "BEARISH"} else "STAND_DOWN"
 
     # Legacy evidence rows remain for response compatibility only. They are not
     # used to recompute the canonical consensus.
@@ -115,6 +139,8 @@ def build_institutional_decision(last: Dict[str, Any], history: Any = None) -> D
         {"name":"BALANCE_CASE","probability":_clip(100-abs(bull_prob-50)*2),"confirmation":"Repeated rejection at both sides of value and declining directional persistence."},
     ]
     headline = f"{bias} {regime.replace('_',' ')} — raw conviction {confidence:.0f}/100"
+    if warming:
+        blockers, headline = ["WARMING_UP"], "Warming up: waiting for the first live result. This is not a decision."
     narrative = canonical.get("narrative", {}).get("executive_summary") or "Canonical institutional decision unavailable."
     return {
         "ok": True, "version": VERSION, "semantic_version": SEMANTIC_VERSION,

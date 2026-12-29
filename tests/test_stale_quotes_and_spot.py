@@ -68,8 +68,16 @@ LIVE = {"price": 6900.0, "age_seconds": 2.0, "source": "polygon_index_snapshot"}
 
 
 def test_page_recommends_on_live_data(monkeypatch):
+    for name in ("TRADE_MAX_RISK_PER_TRADE", "TRADE_MAX_DAILY_LOSS"):
+        monkeypatch.setenv(name, "9000")                # these contracts cost more than $1,000
     data = page(monkeypatch, chain(1), LIVE)
     assert data["recommended"][0]["strike"] == 6900 and data["reasons"] == [] and data["spot"] == 6900
+
+
+def test_page_says_when_everything_is_over_the_risk_limit(monkeypatch):
+    monkeypatch.setenv("TRADE_MAX_RISK_PER_TRADE", "50")
+    data = page(monkeypatch, chain(1), LIVE)
+    assert data["recommended"] == [] and "$50 risk limit" in data["reasons"][0]
 
 
 @pytest.mark.parametrize("rows,quote,words", [

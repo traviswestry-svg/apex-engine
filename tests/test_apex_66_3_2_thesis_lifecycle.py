@@ -190,7 +190,7 @@ def test_only_active_thesis_can_be_actionable(monkeypatch, tmp_path):
 def test_hard_invalidated_thesis_suppresses_otherwise_actionable_decision(monkeypatch, tmp_path):
     _use_tmp_db(monkeypatch, tmp_path)
     state={
-        'session_date':'2026-08-10','market_state':{'price':6000,'regime':'TREND','session_state':'RTH'},
+        'session_date':'2026-08-10','decision_state':'READY','risk':{'approved_side':'CALL'},'market_state':{'price':6000,'regime':'TREND','session_state':'RTH'},
         'institutional_intelligence':{'available':True,'institutional_bias':'BULLISH','confidence':90},
         'auction_intelligence':{'available':True,'auction_state':{'state':'TREND_UP','confidence':85}},
         'institutional_market_structure':{'available':True,'direction':'BULLISH','confidence':85},

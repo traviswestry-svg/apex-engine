@@ -25,12 +25,13 @@ from engine.brokers.paper_adapter import PaperAdapter, results as paper_results
 from engine.options.options_data_bus import OptionsDataBus
 from engine.execution.broker_interface import OrderIntent, envelope
 from engine.execution.complex_options import ComplexLeg, ComplexOrderIntent, build_ticket, validate_ticket
-from engine.execution import order_manager, osi, safety_state
+from engine.execution import order_manager, osi, safety_state, session_monitor
 from engine.execution import trade_risk_guard as guard
 from engine.execution.trade_audit import audit, read_audit
-from engine.execution.canonical_execution import get_execution_boundary
+from engine.execution.canonical_execution import _decision_max_age_seconds, get_execution_boundary
 from engine.execution import canonical_governance as _gov
 from engine.canonical_market_calendar import rth_open
+from engine.operational_runtime import read_scanner_heartbeat
 from zoneinfo import ZoneInfo
 
 # A recommendation needs an SPX price no older than this.
@@ -142,6 +143,7 @@ def register_trade_routes(
     spx_candles_provider: Optional[Callable[[int, int], Any]] = None,
     decision_provider: Optional[Callable[[], Any]] = None,
     alert: Optional[Callable[[str], Any]] = None,
+    refresh_decision: Optional[Callable[[], Any]] = None,
 ) -> None:
     """Attach all trade routes. Optional hooks let app.py inject its existing
     QuantData / Polygon chain fetchers and SPX spot; failover order is
@@ -185,6 +187,25 @@ def register_trade_routes(
         except Exception:
             return {}
         return {"price": _spot(), "age_seconds": None}
+
+    def _option_age(day: str) -> Optional[float]:
+        quality = bus.get_chain("SPX", day, "CALL").get("chain_quality") or {}
+        return quality.get("newest_quote_age_seconds")
+
+    def _decision_age(snap: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        stamp = _gov._parse_epoch((snap or _governance_snapshot() or {}).get("generated_at"))
+        return None if stamp is None else max(0.0, time.time() - stamp)
+
+    def _all_paper_results() -> Dict[str, Any]:
+        if not os.path.exists(safety_state.paper_db_path()):
+            return {"trades": [], "summary": {"sessions": 0, "closed": 0}}
+        return paper_results(safety_state.paper_ledger(), PaperAdapter(live_contract).orders())
+
+    session_monitor.configure(
+        send=alert or (lambda text: False), option_age=_option_age,
+        spot_age=lambda: _spot_quote().get("age_seconds"), heartbeat=read_scanner_heartbeat,
+        blockers=lambda: orders.entry_blockers(_adapter()), snapshot=orders.snapshot,
+        paper_results=_all_paper_results, decision_age=_decision_age, refresh_decision=refresh_decision)
 
     def _expected_path() -> Optional[float]:
         try:
@@ -441,14 +462,32 @@ def register_trade_routes(
         elif spot_age is None or spot_age > MAX_SPOT_AGE_SECONDS:
             reasons.append("The SPX price is " + (f"{_age_text(spot_age)} old." if spot_age is not None
                                                   else "from an unknown time."))
-        recs = [] if reasons else _bus().recommend_contracts(
-            res.get("contracts", []), spot=spot, expected_path=_expected_path(), side=side, chain_quality=quality)
+        cap = guard.RiskLimits.from_env().trade_cap
+        pick = lambda most: _bus().recommend_contracts(
+            res.get("contracts", []), spot=spot, expected_path=_expected_path(), side=side, chain_quality=quality,
+            max_premium=most)
+        recs = [] if reasons else pick(cap / 100)
+        if not recs and not reasons and pick(None):
+            reasons.append(f"Every suitable contract costs more than the ${cap:,.0f} risk limit for one trade.")
         if not recs and not reasons:
             reasons.append("No contract near the SPX price has a fresh quote, a narrow enough spread and enough volume.")
         return jsonify(envelope(True, {
-            "recommended": recs, "reasons": reasons, "spot": spot, "spot_age_seconds": spot_age,
+            "max_risk": cap, "recommended": recs, "reasons": reasons, "spot": spot, "spot_age_seconds": spot_age,
             "spot_source": quote.get("source"), "source": res.get("source"),
-        }, warnings=reasons))
+        }, warnings=reasons, mode=_adapter().mode))
+
+    def _current_call() -> Dict[str, Any]:
+        """What APEX is calling now, by the rules an order is checked against."""
+        snap = _governance_snapshot() or {"available": False}
+        age = _decision_age(snap)
+        side = {"BULLISH": "CALL", "BEARISH": "PUT"}.get(snap.get("direction") or "")
+        checks = {s: _gov.evaluate_open_risk(snap, proposed_side=s, now_epoch=time.time(),
+                                             max_age_seconds=_decision_max_age_seconds()) for s in ("CALL", "PUT")}
+        call = next((s for s, c in checks.items() if c.allow), None)
+        why = [] if call else [str(w).replace("_", " ").lower() for w in snap.get("why_not") or []] or \
+            [b["detail"] for b in checks[side or "CALL"].blockers]
+        return {"warming": not snap.get("available") or age is None, "trade": call, "lean": side,
+                "why_not": why, "age_seconds": None if age is None else round(age, 1)}
 
     @app.route("/api/trade/spx/select-contract", methods=["POST"])
     def _spx_select():
@@ -834,7 +873,7 @@ def register_trade_routes(
 
     @app.route("/api/trade/spx/order-safety")
     def _order_safety_view():
-        data = {**orders.snapshot(), "trading_enabled": _adapter().trading_enabled,
+        data = {**orders.snapshot(), "decision": _current_call(), "trading_enabled": _adapter().trading_enabled,
                 "entry_routing_enabled": _entries_enabled()}
         if request.args.get("check") == "1":
             data["entry_blockers"] = orders.entry_blockers(_adapter())
@@ -843,10 +882,7 @@ def register_trade_routes(
     @app.route("/api/trade/spx/paper-results")
     def _paper_results_view():
         """Every paper trade after spread and fees."""
-        if not os.path.exists(safety_state.paper_db_path()):
-            return jsonify(envelope(True, {"trades": [], "summary": {"sessions": 0, "closed": 0}}, mode="paper"))
-        data = paper_results(safety_state.paper_ledger(), PaperAdapter(live_contract).orders())
-        return jsonify(envelope(True, data, mode="paper"))
+        return jsonify(envelope(True, _all_paper_results(), mode="paper"))
 
     @app.route("/api/trade/spx/settle-order", methods=["POST"])
     def _settle_order():

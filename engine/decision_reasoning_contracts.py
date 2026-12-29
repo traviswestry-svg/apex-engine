@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from typing import Any, Dict, List, Mapping, Optional
 
 VERSION = "69.8.0"
@@ -132,6 +133,16 @@ def _freshness_state(value: Any) -> str:
     return "CURRENT"
 
 
+_SECRET_KEY = re.compile(r"secret|password|api_?key|access_token|auth_token|authorization", re.I)
+
+
+def _without_secrets(value: Any) -> Any:
+    """Evidence is shown on status pages, so credential-like fields never enter it."""
+    if isinstance(value, Mapping):
+        return {k: _without_secrets(v) for k, v in value.items() if not _SECRET_KEY.search(str(k))}
+    return [_without_secrets(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+
 def make_engine_opinion(
     *, engine_name: str, raw_direction: Any, reliability: float,
     correlation_cluster: Optional[str] = None, confidence: Any = None,
@@ -172,7 +183,7 @@ def make_engine_opinion(
         "correlation_cluster": correlation_cluster or CORRELATION_CLUSTERS.get(engine_name, "OTHER"),
         "abstain": abstain,
         "abstain_reason": abstain_reason or ("MISSING_REQUIRED_DATA" if abstain and missing else "NO_DIRECTIONAL_OPINION" if abstain else None),
-        "evidence": evidence if evidence not in (None, "") else {},
+        "evidence": _without_secrets(evidence) if evidence not in (None, "") else {},
         "missing_data": missing,
         "warnings": list(warnings or []),
         "provenance": dict(provenance or {}),
@@ -410,7 +421,8 @@ def build_correlation_aware_consensus(opinions: List[Mapping[str, Any]]) -> Dict
         dominant = "BULLISH" if bull > bear else "BEARISH" if bear > bull else "NEUTRAL"
     dominant_weight = max(bull, bear)
     opposing_weight = min(bull, bear)
-    effective_consensus = 0.0 if directional <= 0 else dominant_weight / directional * 100.0
+    # Neutral engines count: one bullish engine among three neutral ones is not agreement.
+    effective_consensus = 0.0 if directional <= 0 else dominant_weight / (directional + neutral) * 100.0
     disagreement = 0.0 if directional <= 0 else opposing_weight / directional * 100.0
     correlation_penalty = max(0.0, raw_total - effective_total)
     independent_score = 0.0 if not KNOWN_CLUSTERS else len(active_clusters) / len(KNOWN_CLUSTERS) * 100.0

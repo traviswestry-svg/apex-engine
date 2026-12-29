@@ -20,6 +20,9 @@ DEFAULT_LIMIT = 5000
 BOOTSTRAP_LIMIT = 2000
 MAX_INCREMENTAL_PAGES = 4
 MAX_LIVE_LAG_SECONDS = 120.0
+# A delayed futures plan returned up to 20,000 trades a minute, all discarded. While the
+# feed is stale, ask for one trade every 15 minutes to see whether it has become live.
+STALE_RETRY_SECONDS = 900.0
 
 
 def _ns_to_iso(value: Any) -> str:
@@ -245,7 +248,15 @@ def poll_futures_trades(
     store = store or TickMomentumStore()
     state = store.load_state(instrument)
     prior_feed = state.get("feed") if isinstance(state.get("feed"), Mapping) else {}
-    cursor = _cursor_key(prior_feed)
+    was_stale = prior_feed.get("status") == "STALE_TRANSACTION_FEED"
+    if was_stale:
+        try:
+            since = (datetime.now(timezone.utc) - datetime.fromisoformat(str(prior_feed.get("last_success_at")))).total_seconds()
+        except ValueError:
+            since = STALE_RETRY_SECONDS
+        if 0 <= since < STALE_RETRY_SECONDS:
+            return {"ok": True, **dict(prior_feed), "skipped": "DELAYED_FEED_BACKOFF", "transactions_accepted": 0, "buckets_closed": 0}
+    cursor = (0, 0, 0) if was_stale else _cursor_key(prior_feed)
     bootstrap = cursor[0] <= 0
     base = str(base_url or "").rstrip("/")
     if not base or not api_key or not ticker:
@@ -264,7 +275,7 @@ def poll_futures_trades(
 
     endpoint = f"{base}/futures/v1/trades/{ticker}"
     params: dict[str, Any] = {
-        "limit": min(max(int(BOOTSTRAP_LIMIT if bootstrap else limit), 1), 50000),
+        "limit": 1 if was_stale else min(max(int(BOOTSTRAP_LIMIT if bootstrap else limit), 1), 50000),
         "sort": "timestamp.desc" if bootstrap else "timestamp.asc",
         "apiKey": api_key,
     }

@@ -137,6 +137,24 @@
     } catch (e) { panel.hidden = !paper; }
   }
 
+  /* What APEX is calling, shown before a contract is picked. */
+  function drawCall(d) {
+    const line = document.getElementById("apexCall");
+    if (!line) return;
+    let text = "APEX decision unavailable. Do not open a trade.", color = "var(--red)";
+    if (d) {
+      if (d.warming) { text = "APEX is warming up. No decision yet."; color = "var(--muted)"; }
+      else if (d.trade) { text = "APEX IS CALLING A TRADE: " + d.trade + (d.trade === "PUT" ? " (down)" : " (up)"); color = "var(--green)"; }
+      else {
+        text = "NO TRADE" + (d.lean ? " · leaning " + d.lean : "") + (d.why_not.length ? " · " + d.why_not.join("; ") : "");
+        color = "var(--yellow, #d29922)";
+      }
+      if (d.age_seconds != null) text += " · " + Math.round(d.age_seconds) + " s old";
+    }
+    line.textContent = text;
+    line.style.color = color;
+  }
+
   async function load() {
     try {
       const reply = await (await fetch("/api/trade/spx/order-safety")).json();
@@ -144,9 +162,11 @@
       window.apexPaper = paper;
       const badge = document.getElementById("modeBadge");
       if (paper && badge) badge.textContent = "PAPER";
+      drawCall((reply.data || {}).decision);
       draw(reply.data || {}, paper);
       loadPaper(paper);
     } catch (e) {
+      drawCall(null);
       box.replaceChildren(row("Order safety", "unavailable", "bad"));
     }
   }

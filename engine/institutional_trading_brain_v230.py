@@ -235,7 +235,7 @@ def build_institutional_trading_brain(last: Dict[str, Any], history: Any = None,
     supporting.sort(key=lambda x: _f(x.get("contribution")), reverse=True)
     primary = scenarios[0] if scenarios else {"name": "NO_SCENARIO", "probability": 0.0}
     alternate = scenarios[1] if len(scenarios) > 1 else None
-    decision = "TRADE_CANDIDATE" if execution_ready else "WATCH" if base.get("decision") != "STAND_DOWN" else "STAND_DOWN"
+    decision = "WARMING_UP" if base.get("decision") == "WARMING_UP" else "TRADE_CANDIDATE" if execution_ready else "WATCH" if base.get("decision") != "STAND_DOWN" else "STAND_DOWN"
 
     return {
         "ok": True, "version": VERSION, "semantic_version": SEMANTIC_VERSION,

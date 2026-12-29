@@ -193,6 +193,7 @@ This reference is generated from the authoritative registry in `engine/configura
 | `TRADE_FLAT_BY_ET` | RISK | OPTIONAL | 11:55 | string | — | No | Time (HH:MM ET) by which every APEX position is closed. | `11:55` |
 | `TRADE_MAX_HOLD_SEC` | RISK | OPTIONAL | 300 | number | — | No | Seconds after the first fill when APEX closes a position. | `300` |
 | `TRADE_ENTRY_TTL_SEC` | RISK | OPTIONAL | 120 | number | — | No | Seconds an unfilled entry may wait before APEX cancels it. | `120` |
+| `APEX_SESSION_REPORTS` | HEALTH | OPTIONAL | true | boolean | — | No | Sends the Telegram morning check, data outage alerts and end-of-session trade report. | `true` |
 | `GRADE_COST_POINTS` | RISK | OPTIONAL | 0.8 | number | — | No | SPX points taken off every graded trade for the option spread and fees. | `0.8` |
 | `APEX_PAPER_TRADING` | EXECUTION | OPTIONAL | false | boolean | — | No | Practice orders filled from live quotes. Ignored while either real-order switch is on. | `false` |
 | `APEX_PAPER_COST_PER_CONTRACT` | EXECUTION | OPTIONAL | 1.20 | number | — | No | Dollars charged per contract per side on paper fills. | `1.20` |
