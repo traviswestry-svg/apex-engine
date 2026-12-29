@@ -127,6 +127,9 @@ function renderBreadthRegime(d) {
 }
 
 /* ── Ribbon ───────────────────────────────────────────────────────────────── */
+// A missing level is a dash, never $0.00.
+const lvl = (value) => Number(value) > 0 ? '$' + fmt(value) : '—';
+
 function renderRibbon(d) {
   const el = $('ribbon');
   if (!el || !d) return;
@@ -242,13 +245,13 @@ function renderRibbon(d) {
 
     <div class="ribbon-cell">
       <div class="ribbon-label">Call Wall</div>
-      <div class="ribbon-val rv-green">$${fmt(r.call_wall || g.call_wall || ms.call_wall)}</div>
-      <div class="ribbon-sub">Put: $${fmt(r.put_wall || g.put_wall || ms.put_wall)}</div>
+      <div class="ribbon-val rv-green">${lvl(r.call_wall || g.call_wall || ms.call_wall)}</div>
+      <div class="ribbon-sub">Put: ${lvl(r.put_wall || g.put_wall || ms.put_wall)}</div>
     </div>
 
     <div class="ribbon-cell ${flipWarn ? 'ribbon-cell-warn' : ''}">
       <div class="ribbon-label">Gamma Flip</div>
-      <div class="ribbon-val" style="color:${flipWarn ? flipColor : 'var(--amber)'}">$${fmt(zeroGamma)}</div>
+      <div class="ribbon-val" style="color:${flipWarn ? flipColor : 'var(--amber)'}">${lvl(zeroGamma)}</div>
       <div class="ribbon-sub" style="color:${flipWarn ? flipColor : 'var(--faint)'}">${esc(gammaSubLabel)}</div>
     </div>
 
@@ -260,7 +263,7 @@ function renderRibbon(d) {
 
     <div class="ribbon-cell">
       <div class="ribbon-label">VWAP</div>
-      <div class="ribbon-val rv-blue">$${fmt(vwap)}</div>
+      <div class="ribbon-val rv-blue">${lvl(vwap)}</div>
       <div class="ribbon-sub">${poc > 0 ? 'POC $'+fmt(poc) : '--'}${rsLabel ? ' · '+esc(rsLabel) : ''}</div>
     </div>
 
@@ -1697,6 +1700,8 @@ async function _renderAll(data) {
     // 6.0.3 panels
     _r(renderTradeHorizons, data);
     _r(renderBreadthRegime, data);
+    const live = data.market_state || {};
+    window.apexEvidence = { dealer: live.gamma_regime, flow: live.flow_bias, auction: live.auction_state };
     _r(renderRibbon, data);
     _r(renderICI, data);
     _r(renderDecision, data);

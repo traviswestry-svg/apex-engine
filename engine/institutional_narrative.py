@@ -119,14 +119,19 @@ def build_conviction(last_result: Mapping[str, Any], consensus: Optional[Mapping
     consulted only for maturity; no probability is fabricated from aggregate win rate.
     """
     last=_dict(last_result); consensus=_dict(consensus) or build_consensus_gauge(last); ii=_dict(last.get("institutional_intelligence"))
-    confidence=_num(ii.get("confidence") or ii.get("institutional_confidence") or last.get("final_live_confidence"))
+    confidence=next((n for n in (_num(ii.get(k)) for k in ("confidence","institutional_confidence","ici_score")) if n is not None), _num(last.get("final_live_confidence")))
     execution=_dict(last.get("execution_intelligence") or last.get("execution_os")); position=_dict(last.get("position_quality") or last.get("position_quality_snapshot")); readiness=_dict(last.get("readiness") or last.get("morning_readiness"))
     provider=_dict(last.get("provider_health")); event=_dict(last.get("event_intelligence") or last.get("event_risk"))
-    values={"confidence":confidence,"consensus":_num(consensus.get("quality_adjusted_consensus") if consensus.get("quality_adjusted_consensus") is not None else consensus.get("effective_consensus") or consensus.get("agreement_percentage")),"execution":_num(execution.get("execution_score") or execution.get("score")),"position_quality":_num(position.get("score") or position.get("position_quality_score")),"readiness":_num(readiness.get("score") or readiness.get("readiness_score"))}
+    values={"confidence":confidence,"consensus":_num(consensus.get("quality_adjusted_consensus") if consensus.get("quality_adjusted_consensus") is not None else consensus.get("effective_consensus") or consensus.get("agreement_percentage")),"execution":next((n for n in (_num(execution.get(k)) for k in ("execution_score","score","exec_probability")) if n is not None), None),"position_quality":_num(position.get("score") or position.get("position_quality_score")),"readiness":_num(readiness.get("score") or readiness.get("readiness_score"))}
     weights={"confidence":.30,"consensus":.25,"execution":.18,"position_quality":.15,"readiness":.12}; contributors=[]; detractors=[]; available=[]
     for k,v in values.items():
         if v is not None: available.append((k,v,weights[k])); (contributors if v>=70 else detractors).append({"driver":k,"value":round(v,1),"weight":weights[k]})
-    blockers=[]
+    # The three core inputs always carry their weight: a missing one counts as zero, so
+    # little evidence can never look like strong evidence. The other two are optional.
+    missing=[k for k in ("confidence","consensus","execution") if values[k] is None]
+    for k in missing: available.append((k,0.0,weights[k])); detractors.append({"driver":k,"value":None,"weight":weights[k],"reason":"MISSING"})
+    blockers=[f"MISSING_{k.upper()}" for k in missing]
+    if any(k in (consensus.get("unavailable_engines") or []) for k in ("flow","dealer")): blockers.append("FLOW_OR_DEALER_DATA_MISSING")
     if consensus.get("status") in {"UNAVAILABLE","DEGRADED"} and len(consensus.get("active_clusters") or [])<3: blockers.append("INSUFFICIENT_INDEPENDENT_EVIDENCE")
     if _text(execution.get("status")).upper() in {"BLOCKED","UNAVAILABLE","DO_NOT_TRADE"}: blockers.append("EXECUTION_BLOCKED")
     if _text(readiness.get("trading_mode")).upper()=="DO_NOT_TRADE": blockers.append("READINESS_DO_NOT_TRADE")
@@ -142,7 +147,7 @@ def build_conviction(last_result: Mapping[str, Any], consensus: Optional[Mapping
     raw=max(0.0,min(100.0,base-penalty)); raw=0.0 if blockers else raw
     classification="EXTREME" if raw>=95 else "VERY_HIGH" if raw>=85 else "HIGH" if raw>=75 else "MODERATE" if raw>=55 else "LOW"
     grade="A+" if raw>=95 else "A" if raw>=85 else "B" if raw>=75 else "C" if raw>=55 else "D"
-    status="UNAVAILABLE" if not available else "BLOCKED" if blockers else "AVAILABLE"
+    status="UNAVAILABLE" if len(missing)==3 else "BLOCKED" if blockers else "AVAILABLE"
     calibration_state="INSUFFICIENT_HISTORY"; calibration_samples=0; calibration_minimum=None
     try:
         from . import institutional_governance as _gov
@@ -153,7 +158,7 @@ def build_conviction(last_result: Mapping[str, Any], consensus: Optional[Mapping
         elif calibration_state=="READY_FOR_CALIBRATION": calibration_state="READY_FOR_CALIBRATION_MODEL"
     except Exception:
         calibration_state="INSUFFICIENT_HISTORY"
-    return {"schema_version":"apex.conviction.v3","score":round(raw,1),"conviction_score":round(raw,1),"raw_conviction":round(raw,1),"calibrated_conviction":None,"calibration_state":calibration_state,"calibration_sample_size":calibration_samples,"calibration_minimum":calibration_minimum,"grade":grade,"conviction_grade":grade,"classification":classification,"band":classification,"contributors":contributors,"detractors":detractors,"explanation":"Raw conviction combines current evidence coverage, correlation-aware consensus, execution, position quality, readiness and risk penalties. Calibrated conviction remains null until an approved calibration model is supported by sufficient graded history.","blocking_conditions":blockers,"fail_closed":bool(blockers) or not available,"status":status,"direction":consensus.get("dominant_direction","NEUTRAL"),"historical_calibration_applied":False,"dynamic_state_policy":dynamic_policy}
+    return {"schema_version":"apex.conviction.v3","score":round(raw,1),"conviction_score":round(raw,1),"raw_conviction":round(raw,1),"calibrated_conviction":None,"calibration_state":calibration_state,"calibration_sample_size":calibration_samples,"calibration_minimum":calibration_minimum,"grade":grade,"conviction_grade":grade,"classification":classification,"band":classification,"contributors":contributors,"detractors":detractors,"explanation":"Raw conviction combines current evidence coverage, correlation-aware consensus, execution, position quality, readiness and risk penalties. Calibrated conviction remains null until an approved calibration model is supported by sufficient graded history.","blocking_conditions":blockers,"fail_closed":bool(blockers),"status":status,"direction":consensus.get("dominant_direction","NEUTRAL"),"historical_calibration_applied":False,"dynamic_state_policy":dynamic_policy}
 
 def build_institutional_narrative(last_result: Mapping[str, Any], *, session_state: Optional[str] = None,
                                   generated_at: Optional[str] = None) -> Dict[str, Any]:

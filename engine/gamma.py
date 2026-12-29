@@ -3,9 +3,12 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 from datetime import date, datetime, timezone
 import hashlib
+from zoneinfo import ZoneInfo
 
 from .diagnostics import DiagnosticsTrace
 
+EASTERN = ZoneInfo("America/New_York")
+MIN_LEVEL_STRIKES = 10
 INDEX_TICKERS = {"SPX", "SPXW", "I:SPX", "$SPX", "ES", "ES1!", "/ES"}
 
 
@@ -342,15 +345,26 @@ def build_gamma_from_quantdata_response(data: Dict[str, Any], ticker: str = "SPX
         filtered = by_strike
         low_bound, high_bound = min(by_strike), max(by_strike)
 
-    calls_above = {k: v for k, v in filtered.items() if k >= normalized_stock_price}
-    puts_below = {k: v for k, v in filtered.items() if k <= normalized_stock_price}
-    call_pool = calls_above or filtered
-    put_pool = puts_below or filtered
+    # Score and regime describe the whole book. Levels for a same-day index trade come
+    # from the nearest expiration alone; summed over every expiration, the walls sit at
+    # long-dated round numbers hundreds of points away.
+    levels, levels_expiration = filtered, None
+    if (ticker or "").upper() in INDEX_TICKERS:
+        for expiration, curve in sorted(expiration_curves.items(), key=lambda kv: kv[0]):
+            dte = _expiration_dte(expiration, as_of or datetime.now(EASTERN).date())
+            near = {k: v for k, v in curve.items() if low_bound <= k <= high_bound and (v["call"] or v["put"])}
+            if dte is not None and 0 <= dte <= 4 and len(near) >= MIN_LEVEL_STRIKES:
+                levels, levels_expiration = near, str(expiration)[:10]
+                break
+    calls_above = {k: v for k, v in levels.items() if k >= normalized_stock_price}
+    puts_below = {k: v for k, v in levels.items() if k <= normalized_stock_price}
+    call_pool = calls_above or levels
+    put_pool = puts_below or levels
 
     call_wall = max(call_pool.items(), key=lambda kv: abs(kv[1].get("call", 0.0)))[0]
     put_wall = max(put_pool.items(), key=lambda kv: abs(kv[1].get("put", 0.0)))[0]
 
-    zero_details = _calculate_zero_gamma_details(filtered, normalized_stock_price)
+    zero_details = _calculate_zero_gamma_details(levels, normalized_stock_price)
     raw_zero_gamma = zero_details["raw_zero_gamma"]
     active_gamma_flip = zero_details["active_gamma_flip"]
     gamma_flip_candidate = zero_details.get("gamma_flip_candidate")
@@ -362,8 +376,8 @@ def build_gamma_from_quantdata_response(data: Dict[str, Any], ticker: str = "SPX
 
     # Curve-derived extrema are authoritative because they come directly from
     # QuantData exposure-by-strike, not aliases that may or may not be present.
-    high_gamma_strike = max(filtered.items(), key=lambda kv: kv[1].get("net", 0.0))[0]
-    low_gamma_strike = min(filtered.items(), key=lambda kv: kv[1].get("net", 0.0))[0]
+    high_gamma_strike = max(levels.items(), key=lambda kv: kv[1].get("net", 0.0))[0]
+    low_gamma_strike = min(levels.items(), key=lambda kv: kv[1].get("net", 0.0))[0]
 
     total_net = sum(v["net"] for v in filtered.values())
     total_abs = sum(abs(v["call"]) + abs(v["put"]) for v in filtered.values()) or 1.0
@@ -393,13 +407,15 @@ def build_gamma_from_quantdata_response(data: Dict[str, Any], ticker: str = "SPX
         "putPool": "below_spot" if puts_below else "fallback_all_filtered",
     })
 
-    gamma_path = _build_gamma_path(filtered, normalized_stock_price,
+    gamma_path = _build_gamma_path(levels, normalized_stock_price,
                                    active_flip=active_gamma_flip, call_wall=call_wall,
                                    put_wall=put_wall, high_gamma=high_gamma_strike,
                                    low_gamma=low_gamma_strike)
     gamma_term_structure = _build_gamma_term_structure(expiration_curves, normalized_stock_price, as_of=as_of)
 
     quality_flags: List[str] = []
+    if levels_expiration is None and (ticker or "").upper() in INDEX_TICKERS:
+        quality_flags.append("LEVELS_FROM_ALL_EXPIRATIONS")
     if call_wall < normalized_stock_price:
         quality_flags.append("CALL_WALL_BELOW_SPOT_FALLBACK_USED")
     if put_wall > normalized_stock_price:
@@ -416,6 +432,7 @@ def build_gamma_from_quantdata_response(data: Dict[str, Any], ticker: str = "SPX
     return {
         "gex_score": round(score, 1),
         "gex_status": status,
+        "levels_expiration": levels_expiration,
         "call_wall": _round_level(call_wall),
         "put_wall": _round_level(put_wall),
         "high_gamma_strike": _round_level(high_gamma_strike),

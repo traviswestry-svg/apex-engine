@@ -581,9 +581,9 @@
       const berr = (risk.allow && !j.ok && j.errors && j.errors.length) ? j.errors.join("; ") : null;
       html += berr
         ? `<div class="mnote">Broker cost preview unavailable: ${berr}</div>`
-        : `<div class="mnote">Broker cost preview appears here once E*TRADE is connected (Configured: YES) during market hours.</div>`;
+        : `<div class="mnote">No cost preview came back from the broker.</div>`;
     }
-    html += `<div class="mnote" style="opacity:.65">Pre-flight uses regular-hours rules. Live placement re-checks the current session — and placing stays disabled until you explicitly enable it.</div>`;
+    html += `<div class="mnote" style="opacity:.65">${window.apexPaper ? "Paper order: no real money. Every check runs again when you place it." : "Every check runs again when you place the order."}</div>`;
     const n = $("tccModalBody").querySelector(".mnote");
     if (n) n.outerHTML = html;
   }

@@ -241,7 +241,8 @@ class OptionsDataBus:
                             expected_path: Optional[float] = None, side: str = "CALL",
                             max_spread_pct: float = 12.0, min_volume: int = 25,
                             n: int = 3, chain_quality: Optional[Dict[str, Any]] = None,
-                            max_quote_age_seconds: float = 20.0
+                            max_quote_age_seconds: float = 20.0,
+                            max_premium: Optional[float] = None
                             ) -> List[Dict[str, Any]]:
         """Pick near-the-money / slightly-OTM calls that pass liquidity screens.
         expected_path (a projected SPX level) nudges strike selection toward the move."""
@@ -271,6 +272,8 @@ class OptionsDataBus:
                 return False        # an order on this quote would be refused
             if (c.get("volume") or 0) < min_volume:
                 return False
+            if max_premium is not None and c["ask"] > max_premium:
+                return False        # one contract would already break the risk limit
             # slightly OTM bias for calls: strike >= spot - 1 tick
             if side == "CALL" and c["strike"] < spot - 5:
                 return False

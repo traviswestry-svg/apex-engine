@@ -93,6 +93,7 @@ def governance_snapshot_from_decision(decision: Optional[Mapping[str, Any]]) -> 
             or decision.get("decision_authority") == "institutional_decision_object"
         ),
         "actionable": bool(decision.get("actionable")),
+        "why_not": list(decision.get("actionability_blockers") or []),
         "action": str(decision.get("action") or decision.get("decision_state") or "NO_TRADE").upper(),
         "direction": str(decision.get("direction") or "NEUTRAL").upper(),
         "thesis_state": str(thesis_state).upper(),
@@ -191,7 +192,8 @@ def evaluate_open_risk(snapshot: Optional[Mapping[str, Any]], *, proposed_side: 
         res.allow = False
         res.blockers.append({
             "code": CANONICAL_DECISION_NOT_ACTIONABLE,
-            "detail": "Canonical decision is not actionable.",
+            "detail": "APEX is not calling a trade" + (
+                ": " + ", ".join(str(w).replace("_", " ").lower() for w in snap["why_not"]) if snap.get("why_not") else "") + ".",
         })
 
     if str(snap.get("action") or "NO_TRADE").upper() == "NO_TRADE" \

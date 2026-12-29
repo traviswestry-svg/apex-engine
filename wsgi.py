@@ -16,6 +16,7 @@ from engine.application_composition import create_app  # noqa: E402
 from engine.scanner_process_supervisor import ensure_scanner_process
 
 from engine.execution.order_manager import ensure_worker as _ensure_order_worker  # noqa: E402
+from engine.execution.session_monitor import ensure_monitor as _ensure_session_monitor  # noqa: E402
 
 app = create_app()
 
@@ -32,6 +33,8 @@ def _ensure_scanner_after_worker_init() -> None:
 _ensure_scanner_after_worker_init()
 # Follows sent orders and keeps stops in place. Idle unless ETRADE_ENABLE_TRADING is true.
 _ensure_order_worker()
+# Keeps the decision fresh and sends the Telegram session reports.
+_ensure_session_monitor()
 
 # Guaranteed serving-worker path.  If Gunicorn imported WSGI in a master/preload
 # phase, this hook runs after fork on the first request and starts the watchdog
@@ -40,3 +43,4 @@ _ensure_order_worker()
 def _apex_6574_scanner_lifecycle_guard():
     _ensure_scanner_after_worker_init()
     _ensure_order_worker()
+    _ensure_session_monitor()

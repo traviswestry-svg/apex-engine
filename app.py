@@ -8469,12 +8469,14 @@ def api_institutional_os():
 
             # ── APEX 6.3.2 — Flow tape summary ──
             tape_summary: Dict[str, Any] = {}
+            _tape_rows_classified: List[Dict[str, Any]] = []
             if FLOW_TAPE_AVAILABLE and build_flow_tape is not None and QUANTDATA_API_KEY and ORDER_FLOW_ENABLED:
                 try:
                     _tape_tickers = ["SPY", "QQQ", "SPX"]
                     _tape_rows = _fetch_flow_tape_rows(_tape_tickers, size_per_ticker=30)
                     _tape_result = build_flow_tape(_tape_rows, _tape_tickers, min_premium=250_000)
                     tape_summary = _tape_result.get("summary") or {}
+                    _tape_rows_classified = _tape_result.get("rows") or []
                     result["flow_tape_summary"] = tape_summary
                     result["flow_tape_rows_preview"] = (_tape_result.get("rows") or [])[:5]
                 except Exception as _flow_tape_err:
@@ -8658,12 +8660,10 @@ def api_institutional_os():
             flow_intel_2: Dict[str, Any] = {}
             if FLOW_INTEL_2_AVAILABLE and build_flow_intelligence_2 is not None:
                 try:
-                    _fi2_rows = (result.get("flow_tape") or {}).get("rows") or []
-                    _fi2_sum  = (result.get("flow_tape") or {}).get("summary") or {}
                     flow_intel_2 = build_flow_intelligence_2(
                         flow_snapshot = flow_snapshot,
-                        tape_rows     = _fi2_rows,
-                        tape_summary  = _fi2_sum,
+                        tape_rows     = _tape_rows_classified,
+                        tape_summary  = tape_summary,
                         dealer_delta  = dealer_pos.get("delta"),
                         dealer_gamma  = dealer_pos.get("gamma"),
                     )
@@ -14196,6 +14196,7 @@ try:
         polygon_expirations_provider=_poly_expirations_provider,
         decision_provider=_canonical_decision_for_governance,
         alert=send_telegram,
+        refresh_decision=lambda: _schedule_ios_refresh("SPX"),
     )
     print("APEX Trade Command Center routes registered (sandbox).", flush=True)
 except Exception as e:

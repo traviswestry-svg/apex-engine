@@ -9,6 +9,8 @@ def live_state():
         'dealer_positioning': {'delta': {'bias': 'BUYING'}},
         'market_drivers': {'breadth': 'BULLISH'},
         'confirmation': {'bias': 'BULLISH'},
+        'execution_intelligence': {'available': True, 'exec_probability': 75},
+        'flow_intelligence_2': {'available': True, 'flow_conviction': 75},
         'session': 'MARKET_OPEN',
     }
 
