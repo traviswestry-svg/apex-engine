@@ -87,6 +87,6 @@ def test_stream_wrapper_masks_prints():
 
 def test_production_entry_points_install_redaction_first():
     from pathlib import Path
-    for name, later in (("wsgi.py", "create_app()"), ("scanner_worker.py", "import app as apex_app")):
+    for name, later in (("wsgi.py", "from engine.web_application import app"), ("scanner_worker.py", "import app as apex_app")):
         source = Path(name).read_text(encoding="utf-8")
         assert source.index("install_stream_redaction()") < source.index(later)
