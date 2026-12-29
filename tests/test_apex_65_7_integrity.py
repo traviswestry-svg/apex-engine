@@ -139,7 +139,7 @@ def test_6572_status_reports_scanner_owned_collector():
 
 def test_6573_wsgi_has_direct_gunicorn_scanner_fallback():
     from pathlib import Path
-    src = Path("wsgi.py").read_text()
+    src = Path("engine/web_application.py").read_text()
     assert "ensure_scanner_process" in src
     assert 'app.config["APEX_SCANNER_SUPERVISOR"]' in src
     supervisor = Path("engine/scanner_process_supervisor.py").read_text()
@@ -180,7 +180,7 @@ def test_6573_supervisor_respects_external_management(monkeypatch):
 
 def test_6574_wsgi_has_serving_worker_request_bootstrap():
     from pathlib import Path
-    src = Path("wsgi.py").read_text()
+    src = Path("engine/web_application.py").read_text()
     assert "@app.before_request" in src
     assert "_apex_6574_scanner_lifecycle_guard" in src
     assert "_ensure_scanner_after_worker_init()" in src

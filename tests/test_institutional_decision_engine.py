@@ -5,7 +5,7 @@ from engine.institutional_decision_engine import register_institutional_decision
 
 def sample():
     """A strong morning in the field names the live engines really produce."""
-    return {'ticker':'SPX','data_fresh':True,'decision_state':'READY','risk':{'approved_side':'CALL'},
+    return {'ticker':'SPX','session':'MARKET_OPEN','data_fresh':True,'decision_state':'READY','risk':{'approved_side':'CALL'},
         'market_state':{'price':6000,'regime':'TREND','flow_bias':'BULLISH','call_wall':6020,'put_wall':5960,'zero_gamma':5995,'previous_day_high':6010,'previous_day_low':5975,'overnight_high':6005,'overnight_low':5985,'session_high':6004,'session_low':5990,'atr':22,'trend':'UP'},
         'institutional_intelligence':{'available':True,'institutional_bias':'BULLISH','ici_score':82},
         'auction_intelligence':{'available':True,'auction_state':{'state':'TREND_UP','confidence':85}},

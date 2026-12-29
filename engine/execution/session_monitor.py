@@ -10,6 +10,7 @@ stored on the data disk, so a restarted or overlapping worker does not repeat it
 from __future__ import annotations
 
 import datetime as dt
+import glob
 import os
 import threading
 import time
@@ -135,6 +136,16 @@ class SessionMonitor:
                 store.put(key, {"down": not state["down"], "count": count})
                 self._streak[name] = 0
 
+    def _report_set_aside(self) -> None:
+        """Say so when a database was replaced by an empty one: its history is gone from view."""
+        stamp = dt.datetime.fromtimestamp(self._clock(), dt.timezone.utc).strftime("%Y%m%d")
+        folder = os.path.dirname(os.path.abspath(safety_state.store().path))
+        for path in sorted(glob.glob(os.path.join(glob.escape(folder), f"*.corrupt-{stamp}*.bak"))):
+            name = os.path.basename(path)
+            self._once("set-aside:" + name, lambda: (
+                f"APEX DATA PROBLEM: a damaged database was set aside and replaced with an empty one ({name}). "
+                "Do not delete that file."))
+
     # ── reports ───────────────────────────────────────────────────────────
     def morning_text(self, day: str) -> str:
         health = self.health(day)
@@ -201,6 +212,7 @@ class SessionMonitor:
         if WATCH_FROM <= minute < WATCH_UNTIL and self._clock() - self._last_check >= CHECK_SECONDS:
             self._last_check = self._clock()
             self._watch(day, self.health(day))
+            self._report_set_aside()
         if WATCH_UNTIL <= minute < REPORT_UNTIL:
             snap = self._snapshot()
             busy = self._open(snap) or snap.get("unresolved") or any(
