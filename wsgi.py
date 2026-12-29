@@ -8,39 +8,69 @@ preload/fork semantics prevent an import-time watchdog thread from surviving.
 The web process never runs the scanner loop or HLCE collector itself; it only
 supervises a separate ``scanner_worker.py`` process.
 """
+import os
+import sys
+import threading
+import traceback
+
 from engine.log_redaction import install_stream_redaction
 
 install_stream_redaction()
 
-from engine.application_composition import create_app  # noqa: E402
-from engine.scanner_process_supervisor import ensure_scanner_process
+from engine.database_restore_20261229 import restore_once as _restore_databases  # noqa: E402
 
-from engine.execution.order_manager import ensure_worker as _ensure_order_worker  # noqa: E402
-from engine.execution.session_monitor import ensure_monitor as _ensure_session_monitor  # noqa: E402
-
-app = create_app()
+_restore_databases()      # before anything opens a database
 
 
-def _ensure_scanner_after_worker_init() -> None:
-    """Idempotently ensure the scanner exists in the *serving* worker process."""
-    try:
-        app.config["APEX_SCANNER_SUPERVISOR"] = ensure_scanner_process(source="wsgi_lifecycle")
-    except Exception as exc:  # fail web-open, but surface diagnostics
-        app.config["APEX_SCANNER_SUPERVISOR_ERROR"] = f"{type(exc).__name__}: {exc}"
+
+def _loading_in_gunicorn_parent() -> bool:
+    """True when Gunicorn preloads this file in its parent process, before copying it.
+
+    Render turns that on for every Python service (GUNICORN_CMD_ARGS=--preload ...).
+    """
+    frame, gunicorn = sys._getframe(), False
+    while frame is not None:
+        if frame.f_code.co_filename.replace("\\", "/").endswith("gunicorn/arbiter.py"):
+            if frame.f_code.co_name == "spawn_worker":
+                return False
+            gunicorn = True
+        frame = frame.f_back
+    return gunicorn
 
 
-# Fast path for normal non-preloaded Gunicorn workers.
-_ensure_scanner_after_worker_init()
-# Follows sent orders and keeps stops in place. Idle unless ETRADE_ENABLE_TRADING is true.
-_ensure_order_worker()
-# Keeps the decision fresh and sends the Telegram session reports.
-_ensure_session_monitor()
+class _LoadedAfterFork:
+    """Loads APEX in each web worker instead of in the parent.
 
-# Guaranteed serving-worker path.  If Gunicorn imported WSGI in a master/preload
-# phase, this hook runs after fork on the first request and starts the watchdog
-# in the actual worker.  Calls are cheap/idempotent after the scanner exists.
-@app.before_request
-def _apex_6574_scanner_lifecycle_guard():
-    _ensure_scanner_after_worker_init()
-    _ensure_order_worker()
-    _ensure_session_monitor()
+    A process copied while a background thread is inside SQLite is frozen for good at
+    its next database call, and a database opened before the copy reports false errors
+    after it. So the parent opens nothing and starts nothing.
+    """
+
+    def __init__(self) -> None:
+        self._parent, self._app, self._ready = os.getpid(), None, threading.Event()
+        os.register_at_fork(after_in_child=self._after_fork)
+
+    def _after_fork(self) -> None:
+        if self._app is None and os.getppid() == self._parent:
+            self._ready = threading.Event()
+            threading.Thread(target=self._load, name="apex-web-load", daemon=True).start()
+
+    def _load(self) -> None:
+        try:
+            from engine.web_application import app as loaded
+            self._app = loaded
+            self._ready.set()
+        except BaseException:
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(3)         # Gunicorn's "worker failed to boot": the service restarts
+
+    def __call__(self, environ, start_response):
+        self._ready.wait()
+        return self._app(environ, start_response)
+
+
+if _loading_in_gunicorn_parent():
+    app = _LoadedAfterFork()
+else:
+    from engine.web_application import app  # noqa: E402,F401

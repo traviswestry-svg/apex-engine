@@ -30,6 +30,10 @@ from engine.log_redaction import install_stream_redaction  # noqa: E402
 
 install_stream_redaction()
 
+from engine.database_restore_20261229 import restore_once as _restore_databases  # noqa: E402
+
+_restore_databases()      # before anything opens a database
+
 from engine.operational_runtime import write_scanner_heartbeat  # noqa: E402
 from engine.runtime_memory_attribution import snapshot as _memory_snapshot, append_bounded as _memory_append  # noqa: E402
 from engine.paired_runtime_diagnostics import new_cycle_id as _new_cycle_id, begin_stage as _begin_stage, end_stage as _end_stage  # noqa: E402
@@ -317,6 +321,18 @@ def _poll_production_tick_momentum() -> Dict[str, Any]:
     return result
 
 
+def _slowest_loop(worst: Dict[str, Any], marks: list) -> Dict[str, Any]:
+    """Remember the slowest pass since start and which step held it up."""
+    total = marks[-1][1] - marks[0][1]
+    if total <= worst.get("seconds", 0):
+        return worst
+    worst = {"seconds": round(total, 1), "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+             "steps": {name: round(end - before, 1) for (_, before), (name, end) in zip(marks, marks[1:])}}
+    if total > 60:
+        print(f"APEX scanner heartbeat was late: {worst['seconds']} s, steps {worst['steps']}", flush=True)
+    return worst
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -352,7 +368,9 @@ def main() -> int:
         print(f"[HLCE] scanner-owned collector startup failed: {exc}", flush=True)
         return 2
 
+    _slowest: Dict[str, Any] = {}
     while _RUNNING:
+        _marks = [("start", time.monotonic())]
         _cycle_id = _new_cycle_id("heartbeat")
         _cycle_start = _begin_stage(_cycle_id, "HEARTBEAT_CYCLE")
         _memory_checkpoint("HEARTBEAT_CYCLE_START")
@@ -390,6 +408,7 @@ def main() -> int:
             )
 
         _end_stage(_cycle_id, "EVIDENCE_GRADE", _evidence_grade_start)
+        _marks.append(("evidence_grade", time.monotonic()))
         _memory_checkpoint("EVIDENCE_GRADE_COMPLETE")
 
         # APEX 69.0.2 — explicit scanner-owned settlement cadence. The first
@@ -406,6 +425,7 @@ def main() -> int:
                 decision_authority_suppressed=False, source="scanner_worker.py",
             )
 
+        _marks.append(("flow_settlement", time.monotonic()))
         _memory_checkpoint("SETTLEMENT_PASS_COMPLETE")
 
         _tick_feed_pass_start = _begin_stage(_cycle_id, "TICK_FEED_PASS")
@@ -426,15 +446,19 @@ def main() -> int:
             )
 
         _end_stage(_cycle_id, "TICK_FEED_PASS", _tick_feed_pass_start)
+        _marks.append(("tick_feed", time.monotonic()))
         _memory_checkpoint("TICK_FEED_PASS_COMPLETE")
         service = get_hlce_service()
         db = service.status().get("database") or {}
+        _marks.append(("level_status", time.monotonic()))
+        _slowest = _slowest_loop(_slowest, _marks)
         write_scanner_heartbeat({
             "scanner_started": bool(apex_app.SCANNER_STARTED),
             "phase": "RUNNING",
             "bootstrap_source": os.getenv("APEX_SCANNER_BOOTSTRAP_SOURCE", "start_render"),
             "scanner_lease": _PROCESS_LEASE,
             "thread_alive": bool(apex_app.STATE.get("scanner_thread_alive", False)),
+            "slowest_heartbeat_loop": _slowest,
             "last_scan_at": apex_app.SCANNER_STATE.get("updated_at") or apex_app.STATE.get("updated_at"),
             "scan_completion_runtime": apex_app.scanner_completion_runtime_status(),
             "last_error": apex_app.STATE.get("last_error"),
