@@ -185,10 +185,15 @@ def _window_metrics(trigger: Mapping[str, Any], observations: list[Mapping[str, 
     }
 
 
-def _reconcile_window_integrity_conn(conn, *, now: Any = None) -> Dict[str, int]:
-    """Repair derived observatory fields from persisted raw observations only."""
+def _reconcile_window_integrity_conn(conn, *, now: Any = None, only_open: bool = False) -> Dict[str, int]:
+    """Repair derived observatory fields from persisted raw observations only.
+
+    only_open: leave out triggers whose window is over and already settled. The
+    grader runs this every minute; redoing the whole history held it up for minutes.
+    """
     conn.row_factory = sqlite3.Row
-    triggers = conn.execute("SELECT * FROM observed_trade_triggers").fetchall()
+    triggers = conn.execute("SELECT * FROM observed_trade_triggers" + (
+        " WHERE terminal_at IS NULL AND COALESCE(window_integrity_status,'')<>'NOT_APPLICABLE'" if only_open else "")).fetchall()
     counts = {"in_window": 0, "late": 0, "window_missed": 0, "observing": 0, "not_applicable": 0, "reconciled": 0}
     checked_at = _iso(now)
     for raw in triggers:
@@ -439,7 +444,7 @@ def initialize_store(path: Optional[str] = None, *, reconcile: bool = True) -> D
                 conn.execute(f"ALTER TABLE trade_trigger_price_observations ADD COLUMN {name} {decl}")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_trigger_decision_id ON observed_trade_triggers(decision_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_trigger_gamma_snapshot_id ON observed_trade_triggers(canonical_gamma_snapshot_id)")
-        reconciliation = _reconcile_window_integrity_conn(conn) if reconcile else {"reconciled": 0, "skipped": True}
+        reconciliation = _reconcile_window_integrity_conn(conn, only_open=reconcile == "open") if reconcile else {"reconciled": 0, "skipped": True}
         conn.commit()
     return {"ok": True, "status": "READY", "path": resolved, "version": VERSION,
             "schema_version": SCHEMA_VERSION, "canonical_outcome_linkage": True,
@@ -782,7 +787,7 @@ def sync_canonical_outcomes(*, path: Optional[str] = None, evidence_path: Option
     if not Path(resolved).exists():
         return {"ok": True, "status": "WAITING_FOR_TRIGGERS", "linked": 0,
                 "execution_authority": False, "production_effect": PRODUCTION_EFFECT}
-    initialize_store(resolved)
+    initialize_store(resolved, reconcile="open")
     if evidence_path is None:
         from .evidence_pipeline import DEFAULT_DB
         evidence_path = str(DEFAULT_DB)
@@ -802,7 +807,8 @@ def sync_canonical_outcomes(*, path: Optional[str] = None, evidence_path: Option
     with canonical_connect(resolved, timeout=10) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT trigger_id,decision_id,source_event_key FROM observed_trade_triggers "
+            "SELECT trigger_id,decision_id,source_event_key,canonical_grade_status,canonical_grade_label,"
+            "canonical_grade_json,canonical_graded_at FROM observed_trade_triggers "
             "WHERE decision_id IS NOT NULL OR source='CANONICAL_DECISION'"
         ).fetchall()
         for row in rows:
@@ -819,16 +825,21 @@ def sync_canonical_outcomes(*, path: Optional[str] = None, evidence_path: Option
                 "LOSS" if outcome.get("won") is False and grade.get("status") == "GRADED" else
                 str(grade.get("exclusion_reason") or grade.get("status") or "UNKNOWN").upper()
             )
+            grade_json = _json({
+                "status": grade.get("status"), "exclusion_reason": grade.get("exclusion_reason"),
+                "horizon_seconds": grade.get("horizon_seconds"), "outcome": outcome,
+            })
+            linked += 1
+            if (row["decision_id"], row["canonical_grade_status"], row["canonical_grade_label"],
+                    row["canonical_grade_json"], row["canonical_graded_at"]) == (
+                    did, grade.get("status"), label, grade_json, grade.get("graded_at")):
+                continue        # already linked: rewriting thousands of these every minute is pure load
             conn.execute(
                 """UPDATE observed_trade_triggers SET decision_id=?,canonical_grade_status=?,
                    canonical_grade_label=?,canonical_grade_json=?,canonical_graded_at=?,updated_at=?
                    WHERE trigger_id=?""",
-                (did, grade.get("status"), label, _json({
-                    "status": grade.get("status"), "exclusion_reason": grade.get("exclusion_reason"),
-                    "horizon_seconds": grade.get("horizon_seconds"), "outcome": outcome,
-                }), grade.get("graded_at"), _iso(), row["trigger_id"]),
+                (did, grade.get("status"), label, grade_json, grade.get("graded_at"), _iso(), row["trigger_id"]),
             )
-            linked += 1
         conn.commit()
     return {"ok": True, "status": "LINKED" if linked else "NO_MATCHING_TRIGGER_GRADES",
             "linked": linked, "version": VERSION, "execution_authority": False,

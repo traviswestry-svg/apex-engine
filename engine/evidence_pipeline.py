@@ -145,21 +145,44 @@ def record_price(ticker:str, price:Any, observed_at:str|None=None,path: str|Path
  with _connect(path) as c: c.execute("INSERT INTO price_samples(ticker,observed_at,price) VALUES(?,?,?)",(ticker.upper(),observed_at or _now(),p))
  return True
 
+FACTS_BATCH = 200
+
+def _update_decision_facts(c) -> int:
+    """Read each stored decision once and keep the few fields the counts need.
+
+    The snapshots add up to over a gigabyte. Reading all of them on every pass held
+    up the scanner's heartbeat and pushed everything else out of memory. A snapshot
+    never changes after it is stored, so its facts do not either.
+    """
+    c.execute("""CREATE TABLE IF NOT EXISTS decision_facts(decision_id TEXT PRIMARY KEY,reason TEXT NOT NULL,
+        execution_actionable INTEGER NOT NULL,observational INTEGER NOT NULL,release TEXT NOT NULL,
+        gamma_linked INTEGER NOT NULL,learning_eligible INTEGER NOT NULL)""")
+    todo = [r[0] for r in c.execute(
+        "SELECT decision_id FROM decisions WHERE decision_id NOT IN (SELECT decision_id FROM decision_facts)")]
+    for start in range(0, len(todo), FACTS_BATCH):
+        facts = []
+        for did in todo[start:start + FACTS_BATCH]:
+            row = c.execute("SELECT snapshot_json,canonical_gamma_snapshot_id,learning_eligible FROM decisions WHERE decision_id=?", (did,)).fetchone()
+            if row is None: continue
+            try:
+                snap = json.loads(row["snapshot_json"]) or {}
+                fact = (snap.get("eligibility_reason") or "LEGACY_UNSPECIFIED",
+                        int(bool(snap.get("execution_actionable", snap.get("actionable")))),
+                        int(bool(snap.get("observational_learning_eligible"))),
+                        str(snap.get("apex_release_version") or snap.get("version") or "UNKNOWN"))
+            except Exception:
+                fact = ("UNREADABLE_SNAPSHOT", 0, 0, "UNKNOWN")
+            facts.append((did, *fact, int(bool(row["canonical_gamma_snapshot_id"])), int(row["learning_eligible"] == 1)))
+        # Written a batch at a time, so no lock is held while reading.
+        c.executemany("INSERT OR IGNORE INTO decision_facts VALUES(?,?,?,?,?,?,?)", facts)
+        c.commit()
+    return len(todo)
+
 def _release_gamma_linkage(c, current_release: str) -> dict[str, Any]:
     """Reconcile gamma linkage by recorded release without reconstructing history."""
     cohorts: dict[str, dict[str, int]] = {}
-    for row in c.execute("SELECT canonical_gamma_snapshot_id,snapshot_json FROM decisions"):
-        try:
-            snap = json.loads(row["snapshot_json"]) or {}
-        except Exception:
-            snap = {}
-        release = str(snap.get("apex_release_version") or snap.get("version") or "UNKNOWN")
-        cohort = cohorts.setdefault(release, {"decisions": 0, "gamma_linked": 0, "gamma_missing": 0})
-        cohort["decisions"] += 1
-        if row["canonical_gamma_snapshot_id"]:
-            cohort["gamma_linked"] += 1
-        else:
-            cohort["gamma_missing"] += 1
+    for row in c.execute("SELECT release,COUNT(*) n,SUM(gamma_linked) linked FROM decision_facts GROUP BY release ORDER BY MIN(rowid)"):
+        cohorts[row["release"]] = {"decisions": row["n"], "gamma_linked": row["linked"], "gamma_missing": row["n"] - row["linked"]}
     current = dict(cohorts.get(current_release) or {"decisions": 0, "gamma_linked": 0, "gamma_missing": 0})
     current["release_version"] = current_release
     current["linkage_pct"] = round((100.0 * current["gamma_linked"] / current["decisions"]), 2) if current["decisions"] else None
@@ -169,10 +192,11 @@ def _release_gamma_linkage(c, current_release: str) -> dict[str, Any]:
 
 def readiness(path: str|Path=DEFAULT_DB)->dict[str,Any]:
  with _connect(path) as c:
-  total=c.execute('SELECT COUNT(*) n FROM decisions').fetchone()['n']; grade_eligible=c.execute('SELECT COUNT(*) n FROM decisions WHERE learning_eligible=1').fetchone()['n']
+  c.commit(); _update_decision_facts(c)
+  total=c.execute('SELECT COUNT(*) n FROM decision_facts').fetchone()['n']; grade_eligible=c.execute('SELECT COUNT(*) n FROM decision_facts WHERE learning_eligible=1').fetchone()['n']
   graded=c.execute("SELECT COUNT(*) n FROM grading_results WHERE status='GRADED'").fetchone()['n']; excluded=c.execute("SELECT COUNT(*) n FROM grading_results WHERE status='EXCLUDED'").fetchone()['n']; pending=c.execute("SELECT COUNT(*) n FROM decisions WHERE status='PENDING'").fetchone()['n']; samples=c.execute('SELECT COUNT(*) n FROM price_samples').fetchone()['n']
   lastd=c.execute('SELECT MAX(observed_at) v FROM decisions').fetchone()['v']; lastg=c.execute("SELECT MAX(graded_at) v FROM grading_results WHERE status='GRADED'").fetchone()['v']
-  gamma_linked=c.execute("SELECT COUNT(*) n FROM decisions WHERE canonical_gamma_snapshot_id IS NOT NULL").fetchone()['n']; gamma_missing=max(0,total-gamma_linked)
+  gamma_linked=c.execute("SELECT COUNT(*) n FROM decision_facts WHERE gamma_linked=1").fetchone()['n']; gamma_missing=max(0,total-gamma_linked)
   try:
    manifest=json.loads((Path(__file__).resolve().parents[1]/"config"/"apex_release_manifest.json").read_text(encoding="utf-8"))
    current_release=str(manifest.get("apex_version") or "69.10.27")
@@ -180,15 +204,9 @@ def readiness(path: str|Path=DEFAULT_DB)->dict[str,Any]:
    current_release="69.10.27"
   gamma_release_linkage=_release_gamma_linkage(c,current_release)
   reasons={r['exclusion_reason']:r['n'] for r in c.execute("SELECT exclusion_reason,COUNT(*) n FROM grading_results WHERE status='EXCLUDED' GROUP BY exclusion_reason") if r['exclusion_reason']}
-  eligibility_reasons={}; execution_actionable=0; observational_eligible=0
-  for row in c.execute('SELECT snapshot_json FROM decisions'):
-   try:
-    snap=json.loads(row['snapshot_json']) or {}; reason=snap.get('eligibility_reason') or 'LEGACY_UNSPECIFIED'
-    execution_actionable += int(bool(snap.get('execution_actionable', snap.get('actionable'))))
-    observational_eligible += int(bool(snap.get('observational_learning_eligible')))
-   except Exception:
-    reason='UNREADABLE_SNAPSHOT'
-   eligibility_reasons[reason]=eligibility_reasons.get(reason,0)+1
+  eligibility_reasons={r['reason']:r['n'] for r in c.execute('SELECT reason,COUNT(*) n FROM decision_facts GROUP BY reason')}
+  sums=c.execute('SELECT COALESCE(SUM(execution_actionable),0) a,COALESCE(SUM(observational),0) o FROM decision_facts').fetchone()
+  execution_actionable,observational_eligible=sums['a'],sums['o']
  if total==0: status='WAITING_FOR_LIVE_DATA'
  elif grade_eligible==0: status='NO_GRADE_ELIGIBLE_DECISIONS'
  elif pending>0 and samples==0: status='GRADING_WINDOW_NOT_MATURED'
