@@ -330,13 +330,7 @@ def _slowest_loop(worst: Dict[str, Any], marks: list) -> Dict[str, Any]:
     worst = {"seconds": round(total, 1), "at": dt.datetime.now(dt.timezone.utc).isoformat(),
              "steps": {name: round(end - before, 1) for (_, before), (name, end) in zip(marks, marks[1:])}}
     if total > 60:
-<<<<<<< Updated upstream
         print(f"APEX scanner heartbeat was late: {worst['seconds']} s, steps {worst['steps']}", flush=True)
-    return worst
-
-
-=======
-        print(f"APEX scanner bookkeeping was slow: {worst['seconds']} s, steps {worst['steps']}", flush=True)
     return worst
 
 
@@ -393,7 +387,6 @@ def _beat_forever() -> None:
         time.sleep(max(5, int(os.getenv("APEX_SCANNER_PROCESS_HEARTBEAT_SECONDS", "15"))))
 
 
->>>>>>> Stashed changes
 def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -429,13 +422,10 @@ def main() -> int:
         print(f"[HLCE] scanner-owned collector startup failed: {exc}", flush=True)
         return 2
 
-<<<<<<< Updated upstream
-=======
     _write_details({"scanner_started": bool(apex_app.SCANNER_STARTED), "phase": "RUNNING",
                     "bootstrap_source": os.getenv("APEX_SCANNER_BOOTSTRAP_SOURCE", "start_render"),
                     "scanner_lease": _PROCESS_LEASE})
     threading.Thread(target=_beat_forever, name="apex-scanner-beat", daemon=True).start()
->>>>>>> Stashed changes
     _slowest: Dict[str, Any] = {}
     while _RUNNING:
         _marks = [("start", time.monotonic())]
@@ -508,12 +498,7 @@ def main() -> int:
         service = get_hlce_service()
         db = service.status().get("database") or {}
         _marks.append(("level_status", time.monotonic()))
-<<<<<<< Updated upstream
-        _slowest = _slowest_loop(_slowest, _marks)
-        write_scanner_heartbeat({
-=======
         _details = {
->>>>>>> Stashed changes
             "scanner_started": bool(apex_app.SCANNER_STARTED),
             "phase": "RUNNING",
             "bootstrap_source": os.getenv("APEX_SCANNER_BOOTSTRAP_SOURCE", "start_render"),
