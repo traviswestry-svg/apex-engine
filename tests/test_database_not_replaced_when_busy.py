@@ -165,5 +165,9 @@ def test_a_late_heartbeat_names_the_step_that_held_it_up(monkeypatch, capsys):
     import scanner_worker
     worst = scanner_worker._slowest_loop({}, [("start", 0.0), ("evidence_grade", 170.0), ("tick_feed", 171.0)])
     assert worst["seconds"] == 171.0 and worst["steps"] == {"evidence_grade": 170.0, "tick_feed": 1.0}
+<<<<<<< Updated upstream
     assert "was late" in capsys.readouterr().out
+=======
+    assert "was slow" in capsys.readouterr().out
+>>>>>>> Stashed changes
     assert scanner_worker._slowest_loop(worst, [("start", 0.0), ("tick_feed", 2.0)]) is worst

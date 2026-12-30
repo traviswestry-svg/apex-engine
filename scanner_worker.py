@@ -17,6 +17,7 @@ import datetime as dt
 from zoneinfo import ZoneInfo
 import os
 import signal
+import threading
 import time
 from typing import Any, Dict, Mapping, Optional
 
@@ -329,10 +330,70 @@ def _slowest_loop(worst: Dict[str, Any], marks: list) -> Dict[str, Any]:
     worst = {"seconds": round(total, 1), "at": dt.datetime.now(dt.timezone.utc).isoformat(),
              "steps": {name: round(end - before, 1) for (_, before), (name, end) in zip(marks, marks[1:])}}
     if total > 60:
+<<<<<<< Updated upstream
         print(f"APEX scanner heartbeat was late: {worst['seconds']} s, steps {worst['steps']}", flush=True)
     return worst
 
 
+=======
+        print(f"APEX scanner bookkeeping was slow: {worst['seconds']} s, steps {worst['steps']}", flush=True)
+    return worst
+
+
+_BEAT_LOCK = threading.Lock()
+_LAST_DETAILS: Dict[str, Any] = {}
+
+
+def _write_details(details: Dict[str, Any]) -> None:
+    """The full status, once per pass of the main loop."""
+    with _BEAT_LOCK:
+        _LAST_DETAILS.clear()
+        _LAST_DETAILS.update(details, details_updated_at=dt.datetime.now(dt.timezone.utc).isoformat())
+        write_scanner_heartbeat(dict(_LAST_DETAILS))
+
+
+def _sample_price() -> None:
+    snap = _hlce_snapshot_provider() or {}
+    spot = _safe_positive(snap.get("spot") or (snap.get("market_state") or {}).get("price"))
+    if spot is not None:
+        _EVIDENCE_RUNTIME["last_price_result"] = evidence_sample_price(
+            getattr(apex_app, "ASSISTANT_TICKER", "SPX"), spot)
+
+
+def _beat() -> None:
+    """Say the scanner is alive and record the price, however long the bookkeeping takes.
+
+    Grading needs a price at least every two minutes. Whether scans still finish is
+    judged from the last completed scan, which is refreshed here too.
+    """
+    try:
+        _sample_price()
+    except Exception as exc:
+        record_degradation(
+            component="historical_evidence_lifecycle", operation="sample_price", exc=exc,
+            fallback="CONTINUE_SCANNER_WITHOUT_EVIDENCE_TICK",
+            decision_authority_suppressed=False, source="scanner_worker.py")
+    with _BEAT_LOCK:
+        if _LAST_DETAILS:
+            _LAST_DETAILS.update({
+                "thread_alive": bool(apex_app.STATE.get("scanner_thread_alive", False)),
+                "last_scan_at": apex_app.SCANNER_STATE.get("updated_at") or apex_app.STATE.get("updated_at"),
+                "scan_completion_runtime": apex_app.scanner_completion_runtime_status(),
+                "last_error": apex_app.STATE.get("last_error"),
+            })
+            write_scanner_heartbeat(dict(_LAST_DETAILS))
+
+
+def _beat_forever() -> None:
+    while _RUNNING:
+        try:
+            _beat()
+        except Exception as exc:
+            print(f"APEX scanner heartbeat failed: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(max(5, int(os.getenv("APEX_SCANNER_PROCESS_HEARTBEAT_SECONDS", "15"))))
+
+
+>>>>>>> Stashed changes
 def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -368,6 +429,13 @@ def main() -> int:
         print(f"[HLCE] scanner-owned collector startup failed: {exc}", flush=True)
         return 2
 
+<<<<<<< Updated upstream
+=======
+    _write_details({"scanner_started": bool(apex_app.SCANNER_STARTED), "phase": "RUNNING",
+                    "bootstrap_source": os.getenv("APEX_SCANNER_BOOTSTRAP_SOURCE", "start_render"),
+                    "scanner_lease": _PROCESS_LEASE})
+    threading.Thread(target=_beat_forever, name="apex-scanner-beat", daemon=True).start()
+>>>>>>> Stashed changes
     _slowest: Dict[str, Any] = {}
     while _RUNNING:
         _marks = [("start", time.monotonic())]
@@ -381,19 +449,8 @@ def main() -> int:
             return 3
 
         _evidence_grade_start = _begin_stage(_cycle_id, "EVIDENCE_GRADE")
-        # APEX 69.0.1 — feed the canonical decision evidence ledger from the same
-        # real SPX observation source already trusted by HLCE. No proxy/synthetic
-        # price is permitted. Grade matured rows on a bounded cadence.
+        # Grade matured rows on a bounded cadence. Prices are sampled by _beat.
         try:
-            _evidence_snap = _hlce_snapshot_provider() or {}
-            _evidence_spot = _safe_positive(
-                _evidence_snap.get("spot")
-                or (_evidence_snap.get("market_state") or {}).get("price")
-            )
-            if _evidence_spot is not None:
-                _EVIDENCE_RUNTIME["last_price_result"] = evidence_sample_price(
-                    getattr(apex_app, "ASSISTANT_TICKER", "SPX"), _evidence_spot
-                )
             _grade_every = max(30, int(os.getenv("APEX_EVIDENCE_GRADER_SECONDS", "60")))
             _mono = time.monotonic()
             if _mono - float(_EVIDENCE_RUNTIME.get("last_grade_monotonic") or 0.0) >= _grade_every:
@@ -451,8 +508,12 @@ def main() -> int:
         service = get_hlce_service()
         db = service.status().get("database") or {}
         _marks.append(("level_status", time.monotonic()))
+<<<<<<< Updated upstream
         _slowest = _slowest_loop(_slowest, _marks)
         write_scanner_heartbeat({
+=======
+        _details = {
+>>>>>>> Stashed changes
             "scanner_started": bool(apex_app.SCANNER_STARTED),
             "phase": "RUNNING",
             "bootstrap_source": os.getenv("APEX_SCANNER_BOOTSTRAP_SOURCE", "start_render"),
@@ -480,7 +541,10 @@ def main() -> int:
             "flow_learning_runtime": apex_app.flow_learning_runtime_status(),
             "flow_excursion_capture": _flow_pl_store.sample_excursion_health(),
             "tick_momentum_feed": dict(_TICK_MOMENTUM_RUNTIME),
-        })
+        }
+        _marks.append(("status_report", time.monotonic()))
+        _slowest = _slowest_loop(_slowest, _marks)
+        _write_details({**_details, "slowest_heartbeat_loop": _slowest})
         _memory_checkpoint("HEARTBEAT_CYCLE_COMPLETE")
         _end_stage(_cycle_id, "HEARTBEAT_CYCLE", _cycle_start)
         time.sleep(max(5, int(os.getenv("APEX_SCANNER_PROCESS_HEARTBEAT_SECONDS", "15"))))
